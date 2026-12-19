@@ -48,16 +48,9 @@ Se [COMPLIANCE_REPORT.md](COMPLIANCE_REPORT.md).
 ├── hardwarebeskrivelse.txt      Funktionsblokke, komponent- og forbindelsesliste
 ├── softwarebeskrivelse.txt      Firmware og SCPI-kommandoer
 ├── systembeskrivelse.txt        Systemoversigt
-├── CLAUDE.md                    Faseplan og designregler for pipelinen
 │
 ├── architecture_plan.json       Fase 1: blokke, zoner, netklasser, constraints, BOM
 ├── BOM_FASE1.md                 Fase 1: stykliste med KiCad 10-standardfootprints
-├── parse_geometry.py            Fase 2 → component_geometry.json
-├── build_schematic.py           Fase 3 → AC_Milliohmmeter.kicad_sch + project_netlist.json
-├── verify_electrical.py         Fase 4 → ERC_TEST_REPORT.md
-├── place_pcb.py                 Fase 5 → AC_Milliohmmeter.kicad_pcb + PCB_PLACERING_RAPPORT.md
-├── route_pcb.py                 Fase 6 → routet print + ROUTING_RAPPORT.md
-├── verify_full_design.py        Fase 7 → produktion/ + COMPLIANCE_REPORT.md
 │
 ├── AC_Milliohmmeter.kicad_pro   KiCad 10-projekt (åbn denne i KiCad)
 ├── AC_Milliohmmeter.kicad_sch   Skematik
@@ -65,70 +58,7 @@ Se [COMPLIANCE_REPORT.md](COMPLIANCE_REPORT.md).
 ├── produktion/                  Gerber + bor (ZIP), PDF'er, BOM (CSV)
 │
 ├── AC_Milliohmmeter_SCPI/       Arduino-firmware (.ino, ingen eksterne biblioteker)
-├── digital_twin_ac_milliohmmeter.py   Digital tvilling / simulator (PySide6)
-└── hjaelpefiler/                Plangenerator, placeringsbackup og renderværktøj
-```
-
-## Pipeline
-
-```mermaid
-flowchart LR
-    S[Specifikationer] --> P1[Fase 1<br/>gen_plan.py]
-    P1 --> P2[Fase 2<br/>parse_geometry.py]
-    P2 --> P3[Fase 3<br/>build_schematic.py]
-    P3 --> P4[Fase 4<br/>verify_electrical.py]
-    P4 --> P5[Fase 5<br/>place_pcb.py]
-    P5 --> P6[Fase 6<br/>route_pcb.py]
-    P6 --> P7[Fase 7<br/>verify_full_design.py]
-    P7 --> G[Gerber · PDF · BOM<br/>COMPLIANCE_REPORT.md]
-```
-
-| Fase | Script | Hvad det gør | Køretid |
-|---|---|---|---|
-| 1 | `hjaelpefiler/gen_plan.py` | Bygger `architecture_plan.json` (blokke, netliste, constraints) ud fra `plan_base.json` | < 1 s |
-| 2 | `parse_geometry.py` | Læser symboler og footprints fra KiCad 10-bibliotekerne; afviser gættede navne | ~7 s |
-| 3 | `build_schematic.py` | Placerer funktionsblokke og trækker ortogonale ledninger med A*-routing | ~15 s |
-| 4 | `verify_electrical.py` | ERC og elektriske kontroller (flydende indgange, afkobling, isolation, Kelvin) | ~10 s |
-| 5 | `place_pcb.py` | Constraint-baseret placering i zoner (simulated annealing) | 3–11 min |
-| 6 | `route_pcb.py` | A*-routing på 2 lag, netklasser, VREF-stjerne, GND-plan, DRC | ~1 min |
-| 7 | `verify_full_design.py` | Gerber-, bor-, PDF- og BOM-filer og kravmatrix | ~15 s |
-
-### Kør hele kæden
-
-Kræver **KiCad 10** (med `kicad-cli`) og **Python ≥ 3.10**.
-
-```powershell
-pip install -r requirements.txt
-cd hjaelpefiler; python gen_plan.py plan_base.json; cd ..
-python parse_geometry.py
-python build_schematic.py
-python verify_electrical.py
-python place_pcb.py
-Copy-Item AC_Milliohmmeter.kicad_pcb hjaelpefiler/AC_Milliohmmeter_fase5_placering.kicad_pcb
-python route_pcb.py
-python verify_full_design.py
-```
-
-`kicad-cli` findes automatisk på standardplaceringen
-(`C:\Program Files\KiCad\10.0\bin`), i `PATH` eller via `--kicad-cli <sti>`.
-Hvert script afslutter med exit-kode 0 ved PASS og skriver en
-Markdown-rapport. `route_pcb.py` overskriver `AC_Milliohmmeter.kicad_pcb`,
-derfor gemmes placeringen fra Fase 5 som backup i `hjaelpefiler/`.
-
-Efter en ændring i komponenter eller forbindelser rettes
-`hjaelpefiler/gen_plan.py` eller `plan_base.json`, og kæden køres igen fra Fase 1.
-
-## Vigtige designregler
-
-- **4-leder Kelvin:** FORCE± og SENSE± er separate net, der først mødes i
-  klemmen J1 (EMC-PER-032). Silketrykket viser F+, S+, S− og F−.
-- **Galvanisk isolation:** ≥ 4,0 mm kobberfri spalte under U6 og intet
-  GND-fyld på PC-siden (EMC-SAF-031, HW-SAF-009).
-- **VREF_2V5 (virtuel jord):** stjernetopologi fra U4.7 med én gren pr.
-  delkredsløb og spor på ≥ 0,5 mm (EMC-PER-033).
-- **Afkobling:** 100 nF ≤ 5 mm fra forsyningsbenet på U1–U6, U8 og U9 (EMC-PER-034).
-- **Netklasser:** Power 0,8 mm · VREF 0,5 mm · Kelvin 0,5 mm / 0,6 mm frigang ·
-  Sense 0,3 mm · signal 0,25 mm. GND_SYS-plan på B.Cu.
+└── digital_twin_ac_milliohmmeter.py   Digital tvilling / simulator (PySide6)
 
 ## Bestilling af print
 
