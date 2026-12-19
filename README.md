@@ -36,11 +36,6 @@ batterilevetid, PSRR, open-lead-responstid, fasemargin og nøjagtighed efter
 kalibrering. Designforudsætningerne for disse krav er beregnet og godkendt.
 Se [COMPLIANCE_REPORT.md](COMPLIANCE_REPORT.md).
 
-> [!WARNING]
-> Designet er **ikke bygget og testet endnu**. Kropsmålene for modulerne
-> MOD2 (ADS1115), MOD3 (OLED) og MOD6 (USB-TTL) i `architecture_plan.json`
-> skal kontrolleres mod de faktiske moduler, før printet bestilles.
-
 ## Mappestruktur
 
 ```
