@@ -5,12 +5,6 @@ modstande fra **0,01 mΩ til 200 Ω** ved **1 kHz** (nominelt 976,56 Hz). Det t�
 **36 V DC** på måleklemmerne og har en **galvanisk isoleret SCPI-grænseflade**
 (2500 Vrms).
 
-Hele KiCad 10-projektet, dvs. skematik, 2-lags print og produktionsfiler, er
-genereret og verificeret af en deterministisk Python-pipeline ud fra
-specifikationerne i dette repository. Der er ingen håndplacerede koordinater:
-placering og ledningsføring beregnes ud fra komponenternes faktiske geometri
-og de elektriske regler.
-
 | | |
 |---|---|
 | Måleområder | RANGE_LOW 0,01 mΩ – 2 Ω (25 mA RMS) · RANGE_HIGH 2 Ω – 200 Ω (0,25 mA RMS) |
