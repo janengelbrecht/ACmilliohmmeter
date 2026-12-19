@@ -1,0 +1,33 @@
+# --- KiCad: lokale filer, låse og backups -----------------------------------
+*.kicad_prl
+*-backups/
+fp-info-cache
+*.lck
+~*.lck
+\#auto_saved_files#
+_autosave-*
+*.bak
+*-bak
+*.kicad_sch-bak
+*.kicad_pcb-bak
+
+# --- Python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- Arduino IDE ---------------------------------------------------------------
+build/
+*.hex
+*.elf
+
+# --- Editor og operativsystem ---------------------------------------------------
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# --- Claude Code: lokale indstillinger ------------------------------------------
+.claude/settings.local.json

@@ -1,0 +1,380 @@
+================================================================================
+TEKNISK SOFTWARE-SPECIFIKATION OG SYSTEMARKITEKTUR (REV. 2.5 - BENCHMARK + ADR)
+PROJEKT: PRÆCISIONS AC MILLIOHMMETER / BATTERI-IMPEDANSTESTER (FIRMWARE)
+PLATFORM: ARDUINO NANO (ATmega328P, 16 MHz, 2 KB SRAM, 32 KB FLASH)
+LEVERANCEFORMAT: MONOLITISK C++ KILDEKODE (EN ENKELT .INO FIL TIL ARDUINO IDE)
+================================================================================
+
+ÆNDRINGER I REV. 2.5 (følger hardwarebeskrivelse rev. 2.5, 2026-12-19):
+- Nye MCU-ben: D2 = FAULT_N (INT0, aktiv lav) fra open-lead-komparatoren U8,
+  D5 = EXC_EN (LOW = eksitation slukket via Q3/U9). Se SW-SAF-027/028.
+- D10-synkronsignalet toggles i software (Timer1-ISR + COMPB-interrupt), da
+  hardware-toggle af OC1B ikke er muligt i Fast PWM mode 14 (SW-FUN-008).
+- Teststrømmen påvirkes -0,7 % af U9's Ron; kalibreres med CAL:CURR/CAL:VAL.
+
+1. SYSTEMOVERSIGT OG INDUSTRIELLE SOFTWAREPRINCIPPER
+--------------------------------------------------------------------------------
+Dette dokument specificerer firmwarearkitekturen for det 4-leder AC
+milliohmmeter, der er beskrevet i hardwarespecifikationen. Softwaren afvikles
+på en 8-bit ATmega328P mikrocontroller uden operativsystem (bare-metal) og
+styrer synkron DDS-signalgenerering, auto-ranging, 16-bit ADC-opsamling,
+digital filtrering, lokal OLED-brugerflade samt SCPI-fjernstyring.
+
+Da målplatformen har strengt begrænsede ressourcer (2048 bytes SRAM) og
+kræver mikrosekund-præcision samt driftssikkerhed under alle forhold,
+overholder designet følgende industrielle principper:
+- Deterministisk Real-Time afvikling: Eksitationssignal og Lock-In reference
+  genereres udelukkende via hardware-timers (Timer1 ISR + OC1B) uden jitter
+  fra I2C- eller UART-kommunikation.
+- Statisk hukommelsesallokering (MISRA-C++ praksis): Dynamisk allokering på
+  heapen (new, malloc, Arduino String-objekter) er strengt forbudt for at
+  undgå hukommelsesfragmentering og stack-kollisioner ved langtidsdrift.
+- Ikke-blokerende tilstandsmaskine (Non-blocking FSM): Hovedløkken kører
+  kooperativt uden brug af delay(), hvilket sikrer hurtig respons på
+  SCPI-kommandoer og stabil opdateringsfrekvens på displayet.
+- Hardware Watchdog (WDT) og Brown-Out Detection (BOD): WDT (2,0 s timeout /
+  WDTO_2S, suppleret af 10 ms I2C-timeout og software-heartbeat i loop())
+  nulstilles kun, når alle kritiske opgaver (Timer1, ADC, SCPI) afvikles
+  korrekt. ATmega328P BOD-fuse konfigureres til 4,3 V.
+- Power-On Self-Test (POST): Ved opstart verificeres I2C-enheder (0x48, 0x3C)
+  samt EEPROM magic-header, version og CRC16. VREF-verifikation udføres
+  indirekte via ADS1115 ved at tvinge Lock-In-udgangen til VREF_2V5 og
+  verificere, at |V_diff| < 10 mV.
+- I2C Bus Recovery: Ved hængende I2C-bus (10 ms timeout) afsendes automatisk
+  9 SCL-clockpulser for at frigøre SDA før geninitialisering af TWI.
+- Monolitisk kodeorganisering (Single .INO Architecture): Al kode leveres i
+  én samlet .ino-fil opdelt i logiske navnerum/klasser med tydelige
+  sektor-headers, så den kan kompileres direkte i Arduino IDE uden komplekse
+  filstrukturer.
+
+2. OVERORDNET SOFTWARE-BLOKDIAGRAM (ASCII)
+--------------------------------------------------------------------------------
+
+  +-------------------------------------------------------------------------+
+  | HARDWARE LAYER (ATmega328P Periferi & Eksterne Moduler via I2C/UART)    |
+  | [Timer1 PWM/OC1B]  [D4 Relæ]   [I2C: ADS1115 & OLED]   [UART: ADuM1201] |
+  +-------------------------------------------------------------------------+
+          |                |                |                     |
+          v                v                v                     v
+  +---------------+ +-------------+ +---------------+   +-------------------+
+  | MODUL 1:      | | MODUL 2:    | | MODUL 3:      |   | MODUL 6:          |
+  | SignalGen     | | RangeMgr    | | AdcDriver     |   | ScpiParser        |
+  | (DDS & OC1B)  | | (Auto/Man)  | | (ADS1115 I2C) |   | (Ringbuffer/Cmd)  |
+  +---------------+ +-------------+ +---------------+   +-------------------+
+          |                |                |                     |
+          |                +-------+--------+                     |
+          |                        |                              |
+          |                        v                              |
+          |               +-----------------+                     |
+          |               | MODUL 4:        |                     |
+          +-------------->| MeasurementCore |<--------------------+
+           (Fase-offset)  | (DSP, Cal, R_x) |
+                          +-----------------+
+                                   |
+                   +---------------+---------------+
+                   |                               |
+                   v                               v
+          +-----------------+             +-----------------+
+          | MODUL 5:        |             | MODUL 7:        |
+          | CalibrationMgr  |             | DisplayUI       |
+          | (EEPROM CRC16)  |             | (SSD1306 OLED)  |
+          +-----------------+             +-----------------+
+
+3. DETALJERET BLOKBESKRIVELSE, KLASSESTRUKTUR OG ALGORITMER
+--------------------------------------------------------------------------------
+
+3.1 MODUL 1: SignalGen (Synkron DDS Sinus- og Referencegenerator)
+--------------------------------------------------------------------------------
+Klasse / Struktur: class SignalGenerator (Statisk singleton-instans)
+Hardware-ressourcer: Timer1 (16-bit), Pin D9 (OC1A PWM), Pin D10 (PB2, Sync
+Out som almindelig udgang; SPI deaktiveres eksplicit i setup() med
+`SPCR &= ~_BV(SPE);`), Pin D5 (EXC_EN, eksitation til/fra).
+
+Designvalg og algoritme:
+Timer1 konfigureres i Fast PWM mode (Mode 14, TOP = ICR1 = 511) med
+prescaler = 1:
+  f_pwm = f_cpu / (1 + ICR1) = 16.000.000 / 512 = 31.250,0 Hz.
+
+Ved hver Timer1 Overflow Interrupt (hvert 32,0 us / 512 CPU-cyklusser)
+opdateres duty-cycle (OCR1A) fra en 32-elements opslagstabel (LUT) lagret i
+Flash-hukommelse (PROGMEM). ISR'en bruger ca. 20-35 cyklusser (< 7 % CPU),
+har højeste prioritet (øvrige ISR'er holdes minimale så samlet tid < 32 µs)
+og tæller en heartbeat-variabel op, som overvåges i loop().
+  f_out = f_pwm / 32 = 31.250,0 / 32 = 976,5625 Hz.
+
+Amplituden i SINE_LUT er fast skaleret således, at udgangen efter 2.-ordens
+lavpasfilteret (U1A) giver 0,500 V RMS ±0,5 % ind i Howland-strømpumpen
+(0,0707 Vp nominelt over DUT, maks. 0,100 Vp). Pin D10 (PB2) bruges som
+almindelig udgang og toggles i software: phase_offset (uint16_t, 0..16383
+timer-ticks = 360° / 16.384 = 0,022°) opdeles i et LUT-indeks
+(phase_offset >> 9, 0..31) og en tick-position (phase_offset & 511). Når
+OVF-ISR'en når det valgte LUT-indeks (og indeks + 16 for den modsatte
+flanke), skrives tick-positionen i OCR1B og TIMER1_COMPB-interruptet
+aktiveres for netop den PWM-periode; COMPB-ISR'en toggler PB2 (PINB =
+_BV(PB2)) og slår sig selv fra. Jitter er begrænset til en fast, kendt
+interrupt-latens (~4–6 cyklusser), som kalibreres ud med CAL:PHAS.
+Begrundelse: I Fast PWM mode 14 betyder COM1B1:0 = 01 "OC1B frakoblet", og
+et hardware-compare-toggle ville ske hver PWM-periode (31,25 kHz), ikke ved
+976,56 Hz.
+
+Eksitationsstyring (EXC_EN, D5): D5 sættes som udgang LOW som noget af det
+første i setup() (eksitation slukket via D14 -> Q3 -> U9) og sættes først
+HIGH, når POST er bestået og måling frigives (SW-SAF-028).
+
+3.2 MODUL 2: RangeMgr (Områdevælger og Hysterese-algoritme)
+--------------------------------------------------------------------------------
+Klasse / Struktur: class RangeManager
+Hardware-ressourcer: Pin D4 (Styring af reed-relæ K1, maks. 50 mΩ).
+
+Designvalg og algoritme:
+- RANGE_LOW  (0,01 mOhm - 2,0 Ohm): D4 = LOW  (K1 = NC, R11 = 20 Ohm, 25 mA).
+- RANGE_HIGH (2,0 Ohm - 200 Ohm):   D4 = HIGH (K1 = NO, R12 = 2 kOhm, 0,25 mA).
+
+Auto-Range (standard ved opstart) anvender hysterese og indsvingningstid:
+1. Skift LOW -> HIGH ved R_dut > 2,10 Ohm (eller |V_adc| > 1,48 V DC som
+   ekstra sikkerhedsfang med ~10 % margin mod mætning).
+2. Skift HIGH -> LOW ved R_dut < 1,85 Ohm.
+3. Efter ethvert relæskift blokeres gyldige målinger i 250 ms
+   (STATUS_SETTLING), så C1-C4 og C15 (5 * tau_out = 165 ms) falder til ro.
+
+3.3 MODUL 3: AdcDriver (ADS1115 I2C Driver og Dynamisk PGA-skalering)
+--------------------------------------------------------------------------------
+Klasse / Struktur: class Ads1115Driver
+Hardware-ressourcer: Hardware TWI/I2C (A4/SDA, A5/SCL, 400 kHz Fast Mode,
+pull-up-modstande R_I2C_SDA/SCL = 2,2 kΩ).
+
+Designvalg og algoritme:
+ADS1115 konfigureres til differentiel måling mellem AIN0 (Lock-In udgang) og
+AIN1 (VREF_2V5) i ikke-blokerende Single-Shot tilstandsmaskine ved 16 SPS
+(standard; 8 SPS kan tilvælges ved høj 50 Hz-støj, konverteringstid 125 ms).
+Konverteringen startes i én loop()-iteration og aflæses 65 ms (eller 130 ms)
+senere via millis(), så loop() aldrig blokerer > 1 ms.
+
+Automatisk PGA-skalering med hysterese (undgår klapren ved grænseværdier):
+- PGA_6_144V (187,5 uV/LSB) -> |V_adc| >= 2,000 V
+- PGA_2_048V (62,50 uV/LSB) -> 0,240 V <= |V_adc| < 2,000 V
+- PGA_0_256V (7,8125 uV/LSB) -> |V_adc| < 0,240 V (Høj opløsning)
+
+Driveren har 10 ms timeout på I2C-transaktioner samt 9-puls SCL-bus-recovery.
+
+3.4 MODUL 4: MeasurementCore (DSP-filtrering og Modstandsberegning)
+--------------------------------------------------------------------------------
+Klasse / Struktur: class MeasurementEngine
+
+Designvalg og algoritme:
+1. Median-filter (3-punkts): Fjerner enkeltstående impulsstøj.
+2. Adaptivt EMA-filter: alfa = 0,25 ved stabile signaler; filteret nulstilles
+   ved spring > max(5 % af nuværende værdi, 10 * støj-sigma).
+3. Dynamisk VCC-kompensation: VCC_5V måles mod den eksterne
+   præcisionsreference LM4040AIZ-2.5 (ikke intern ±10 % bandgap) for at
+   kompensere L7805CV's temperaturdrift (-220 ppm/°C).
+
+Modstandsberegning (R_dut):
+  V_diff = (ADC_counts * lsb_voltage) - offset_v[range][pga]
+  temp_comp_factor = 1 + alpha * (T_measured - T_cal) // alpha ≈ 15 ppm/°C
+  R_dut  = V_diff * cal_gain_factor[range] * temp_comp_factor
+           * (5,000 / measured_vcc_v)
+
+Standardværdier ved første opstart (før CAL:ZERO / CAL:VAL):
+- offset_v[range][pga]  = 0,0 V
+- cal_gain_factor[LOW]  = 1 / (28,36 * 0,025)   ≈ 1,4104 Ohm/V
+- cal_gain_factor[HIGH] = 1 / (28,36 * 0,00025) ≈ 141,04 Ohm/V
+
+Detektion af åben ledning: Hvis |V_dc_out| > 1,90 V i RANGE_HIGH i > 100 ms,
+sættes statusflaget STATUS_OPEN_LEAD (SCPI SYST:ERR? -400).
+
+Hardware open-lead (FAULT_N, D2/INT0, SW-SAF-027): Hardwaren (U8 -> Q3 ->
+U9) slukker selv eksitationen < 1 ms efter, at FORCE_NODE forlader vinduet
+VREF ± 0,90 V. INT0-ISR'en (faldende flanke) låser tilstanden: EXC_EN = LOW,
+STATUS_OPEN_LEAD sættes, og et genforsøgs-ur startes. Hvert 500 ms sættes
+EXC_EN HIGH i et testburst på højst 5 ms; forbliver FAULT_N høj i hele
+burstet, frigives målingen igen (efter 250 ms STATUS_SETTLING). FAULT_N-
+udløsning under STATUS_SETTLING (relæskift, Form C bryder før slutning)
+registreres ikke som fejl. ISR'en er kort (< 20 cyklusser) og må ikke
+forsinke TIMER1_OVF ud over 32 µs-budgettet.
+
+3.5 MODUL 5: CalibrationMgr (Ikke-flygtig Kalibrering og Dataintegritet)
+--------------------------------------------------------------------------------
+Klasse / Struktur: class CalibrationManager
+Hardware-ressourcer: ATmega328P intern EEPROM (1024 bytes).
+
+Pakket C++ struct (`__attribute__((packed)) struct CalData`):
+- uint32_t magic_header (0x4D4F484D = "MOHM")
+- uint16_t struct_version (0x0004)
+- float offset_v[2][3] (offset i Volt pr. område og PGA-trin)
+- float scale_low, scale_high (Ohm/Volt inkl. K1-kontaktmodstand)
+- float i_test_low, i_test_high (faktisk målt strøm fra CAL:CURR)
+- float t_cal (kalibreringstemperatur i °C)
+- uint16_t phase_offset (0..16383 timer-ticks til OC1B Lock-In fase)
+- uint16_t crc16 (CRC-16-CCITT checksum over hele struct'en)
+
+3.6 MODUL 6: ScpiParser (IEEE 488.2 / SCPI Kommando-fortolker)
+--------------------------------------------------------------------------------
+Klasse / Struktur: class ScpiInterpreter
+Hardware-ressourcer: Hardware UART0 (115200 baud, 8N1) via ADuM1201 isolator.
+
+Fast allokeret char-buffer på 64 bytes (char rx_buf[64]). Ved overflow
+(> 63 tegn) kasseres resten af linjen indtil <LF>, og SYST:ERR? sættes til
+-100 ("Command too long"). Alle svar er ASCII afsluttet med <LF>.
+
+Understøttede SCPI-kommandoer:
+- *IDN?                       -> "DIY-INST,AC-MILLIOHM-36V,SN001,2.4"
+- *RST                        -> Nulstiller til Auto-Range og rydder fejlstatus
+- MEAS:RES?                   -> Seneste gyldige modstand i Ohm
+- MEAS:VOLT:ADC?              -> Rå demoduleret DC-spænding i Volt
+- MEAS:ADC:RAW?               -> Rå ADS1115 counts (diagnostic)
+- MEAS:TEMP?                  -> Temperatur fra U7/DS18B20 (°C)
+- CONF:RANG <AUTO|LOW|HIGH>   -> Vælger måleområde
+- CONF:RANG?                  -> Returnerer altid 2 felter + <LF>:
+                                 "AUTO,LOW", "AUTO,HIGH", "MAN,LOW", "MAN,HIGH"
+- CAL:ZERO                    -> Nulpunktskalibrering (kræver kortslutning)
+- CAL:CURR <float>            -> Gemmer faktisk målt teststrøm (A RMS)
+- CAL:VAL <float>             -> Kalibrerer skala mod referencemodstand (Ohm)
+- CAL:PHAS <0..16383>         -> Justerer OC1B Lock-In fase-offset
+- CAL:SAVE                    -> Gemmer CalData med CRC16 i EEPROM
+- SYST:ERR?                   -> 0="No error", -100="Syntax/length error",
+                                 -200="Range error", -300="POST/HW fault",
+                                 -400="Open lead"
+
+3.7 MODUL 7: DisplayUI (SSD1306 OLED Brugerflade)
+--------------------------------------------------------------------------------
+Klasse / Struktur: class OledInterface
+Hardware-ressourcer: I2C adresse 0x3C (128x64 pixel monokrom OLED).
+
+Anvender side-baseret tekstdriver (U8x8 / SSD1306Ascii) eller direkte I2C
+PROGMEM-font (< 60 bytes SRAM) med 5 Hz opdatering (hvert 200 ms), opdelt så
+der kun skrives én tekstlinje pr. loop()-gennemløb (< 1 ms blokering).
+
+Skærmlayout (128x64):
+- Linje 0 (Top-bar):   [AC MILLIOHM 1kHz]   [RNG: LOW / HIGH / AUTO]
+- Linje 2-4 (Hovedtal): Stor skrift: f.eks. "  12.45 mOhm " eller " 142.8 Ohm "
+- Linje 6 (Status):    "V_adc: 14.2mV  PH:02" eller "OPEN LEAD / OVERLOAD"
+- Linje 7 (Bund-bar):  "SCPI: 115200  [CAL OK]"
+
+4. OVERORDNET EKSEMPEL PÅ ENKELT-FIL KONSTRUKTION (.INO STRUKTUR)
+--------------------------------------------------------------------------------
+Den endelige leverance leveres som én samlet fil: `AC_Milliohmmeter_SCPI.ino`.
+Filen struktureres strengt i følgende sekvens, så den kompilerer fejlfrit i
+Arduino IDE uden eksterne header-filer (.h/.cpp):
+
+  // =========================================================================
+  // SEKTOR 1: BIBLIOTEKER, KONSTANTER OG HARDWARE PIN-DEFINITIONER
+  // =========================================================================
+  #include <Wire.h>
+  #include <EEPROM.h>
+  #include <avr/pgmspace.h>
+  #include <avr/wdt.h>
+  // (Pin-mapping: D2=FAULT_N/INT0, D3=DS18B20, D4=Relay, D5=EXC_EN, D9=PWM,
+  //  D10=Sync (software-toggle), A0=VREF_2V5 (VCC-måling), I2C=0x48 & 0x3C)
+
+  // =========================================================================
+  // SEKTOR 2: DATASTRUKTURER OG PROGMEM SINUSTABEL
+  // =========================================================================
+  const uint16_t SINE_LUT[32] PROGMEM = { ... }; // Skaleret til <= 0,100 Vp
+  struct __attribute__((packed)) CalData { ... };
+
+  // =========================================================================
+  // SEKTOR 3: HARDWARE-NÆRE DRIVERE (SignalGen, Ads1115Driver, OledDriver)
+  // =========================================================================
+  class SignalGenerator { ... };
+  ISR(TIMER1_OVF_vect) { ... }   // LUT -> OCR1A, vælger fase-periode
+  ISR(TIMER1_COMPB_vect) { ... } // toggler D10 (PB2) én gang
+  ISR(INT0_vect) { ... }         // FAULT_N: lås eksitation (EXC_EN = LOW)
+  class Ads1115Driver { ... };
+
+  // =========================================================================
+  // SEKTOR 4: FORRETNINGSLOGIK (CalibrationMgr, RangeMgr, MeasurementCore)
+  // =========================================================================
+  class CalibrationManager { ... };
+  class MeasurementEngine { ... };
+
+  // =========================================================================
+  // SEKTOR 5: KOMMUNIKATION OG UI (ScpiInterpreter, DisplayUI)
+  // =========================================================================
+  class ScpiInterpreter { ... };
+  class DisplayUI { ... };
+
+  // =========================================================================
+  // SEKTOR 6: GLOBALE STATISKE INSTANSER, SETUP() OG HOVED-LOOP()
+  // =========================================================================
+  void setup() { ... } // D5=LOW først; SPCR &= ~_BV(SPE); POST; BOD-tjek; WDTO_2S
+  void loop()  { ... } // Ikke-blokerende tidsstyring med millis() + wdt_reset()
+
+5. HUKOMMELSESBUDGET (ATmega328P RESSOURCEALLOKERING)
+--------------------------------------------------------------------------------
+- Flash (estimeret, verificeres v/kompilering): ~15.400 bytes af 30.720 bytes
+  (maks. krav: <= 18.000 B).
+- SRAM (statisk):    ~748 bytes af 2.048 bytes (ca. 36,5 % udnyttet).
+- Fri SRAM til Stack: ~1.300 bytes (> 1 KB margin mod stack-overflow).
+
+6. ARCHITECTURE DECISION RECORDS (ADR) - SOFTWARE
+--------------------------------------------------------------------------------
+
+ADR-006: Monolitisk single-file .ino og forbud mod dynamisk heap-allokering
+- Status:      GODKENDT (2026-12-17)
+- Sporbarhed:  SW-ENV-001, SW-QMS-002, SW-PER-004, SW-MEM-021, TST-SW-004
+- Kontekst:    ATmega328P har kun 2048 bytes SRAM. Brug af Arduino String
+               eller new/malloc skaber heap-fragmentering, som over tid fører
+               til uforudsigelige nedbrud og stack-kollisioner.
+- Beslutning:  Hele firmwaren leveres i én enkelt .ino-fil opdelt i 6 klare
+               sektorer med strengt statisk hukommelsesallokering (MISRA-C++
+               praksis) og en fast 64-byte char-buffer til SCPI.
+- Alternativer:
+  1. Multi-fil struktur (.h/.cpp) (forkastet: øger risiko for fejl ved
+     import i Arduino IDE).
+  2. Arduino String-klasse til SCPI-parsing (forkastet: RAM-fragmentering).
+- Konsekvenser:
+  (+) Over 1,3 KB garanteret fri SRAM til stack og interrupt-afvikling.
+  (+) Kompilerer direkte i Arduino IDE uden eksterne projektopsætninger.
+
+ADR-007: Side-baseret OLED-driver uden 1024-byte SRAM-framebuffer
+- Status:      GODKENDT (2026-12-17)
+- Sporbarhed:  SW-MEM-023, SW-PER-024, TST-SW-005
+- Kontekst:    Standardbiblioteket Adafruit_SSD1306 reserverer 1024 bytes SRAM
+               til en fuld framebuffer, hvilket optager 50 % af hele MCU'ens
+               arbejdshukommelse.
+- Beslutning:  Anvend en side-baseret tekstdriver (U8x8 / SSD1306Ascii) eller
+               direkte I2C-kommandoer med PROGMEM-font (< 60 bytes SRAM),
+               opdelt til 1 tekstlinje pr. loop()-gennemløb.
+- Alternativer:
+  1. Adafruit_SSD1306 med fuld grafik-framebuffer (forkastet: stack-risiko).
+  2. Ekstern karakter-LCD (forkastet: større fysisk fodaftryk og mere strøm).
+- Konsekvenser:
+  (+) Frigør ~960 bytes SRAM til sikker stack-margin.
+  (+) Stabil 5 Hz skærmopdatering uden påvirkning af Timer1 ISR.
+
+ADR-008: Timer1 Fast PWM + ISR-styret D10-toggle til synkron 1 kHz eksitation
+- Status:      GODKENDT (2026-12-17)
+- Sporbarhed:  SW-FUN-005..008, SW-PER-007, TST-SW-001
+- Kontekst:    ATmega328P mangler en ægte DAC. Software-genererede forsinkelser
+               med micros()/delay() giver jitter, når I2C eller UART afvikles.
+- Beslutning:  Konfigurér 16-bit Timer1 i Fast PWM Mode 14 (31,25 kHz) med en
+               32-punkts LUT i PROGMEM (976,56 Hz udgang, skaleret til maks.
+               0,100 Vp over DUT). D10 (PB2) toggles af TIMER1_COMPB-ISR i den
+               PWM-periode, OVF-ISR'en vælger ud fra uint16_t phase_offset
+               (0..16383, 0,022° opløsning). Rev. 2.4's hardware-OC1B-toggle
+               er forkastet: COM1B = 01 frakobler OC1B i mode 14.
+- Alternativer:
+  1. Ekstern SPI/I2C DAC (forkastet: unødvendig hardware og bus-belastning).
+  2. Software-timing i loop() (forkastet: uacceptabel fase-jitter).
+- Konsekvenser:
+  (+) Faselåst eksitation og 0,022° opløsning over hele 360°; fast
+      interrupt-latens kalibreres ud med CAL:PHAS.
+  (-) To ekstra korte ISR'er (OVF og COMPB) skal holdes inden for 32 µs.
+  (+) Overholder det skærpede 0,100 Vp spændingskrav over DUT.
+
+ADR-009: Hardware WDT (2,0 s), BOD (4,3 V), POST og 9-puls I2C-bus-recovery
+- Status:      GODKENDT (2026-12-17)
+- Sporbarhed:  SW-SAF-025, SW-SAF-026, SW-INT-012, TST-SW-005, TST-INT-004
+- Kontekst:    Kravet om 100 % pålidelig drift under alle forhold kræver
+               automatisk gendannelse ved spændingsdyk, ESD eller låst I2C-bus.
+- Beslutning:  Aktivér Hardware Watchdog (WDTO_2S), sæt BOD-fuse til 4,3 V,
+               udfør Power-On Self-Test (POST for 0x48, 0x3C og EEPROM CRC16,
+               VREF indirekte via ADS1115) og implementér 10 ms I2C-timeout
+               + automatisk 9-puls SCL-recovery ved bus-låsning.
+- Alternativer:
+  1. Ingen fejlhåndtering (forkastet: risiko for permanent frysning).
+- Konsekvenser:
+  (+) Selvhelbredende firmware uden behov for manuel nulstilling.
+  (+) Fejl opdages deterministisk ved opstart før måling frigives.
+================================================================================

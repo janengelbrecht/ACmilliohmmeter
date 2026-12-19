@@ -1,0 +1,793 @@
+================================================================================
+TEKNISK HARDWARE-SPECIFIKATION OG SYSTEMBESKRIVELSE (REV. 2.5 - BENCHMARK + ADR)
+PROJEKT: PRÆCISIONS AC MILLIOHMMETER / BATTERI-IMPEDANSTESTER (0,01 mΩ - 200 Ω)
+ARKITEKTUR: 5 V THT ANALOG LOCK-IN, GALVANISK ISOLERET SCPI, 36 V DC BESKYTTELSE
+MÅLSÆTNING: OVERGÅR KOMMERCIELLE TOPINSTRUMENTER (OPLØSNING 10 µΩ, < ±0,05 %)
+================================================================================
+
+ÆNDRINGER I REV. 2.5 (arkitekturanalyse Fase 1, 2026-12-19):
+- Netlisterettelser: U2.5 fjernet fra VREF_2V5, U4.3 (+IN_A) til VREF_2V5,
+  R20.2 kun i INV_NODE, FORCE_RET/ADC_REF_IN sammenlagt med VREF_2V5,
+  MOD1.A0 til VREF_2V5, ny afkobling C28 (U8) og C29 (U9).
+- U1 (begge halvdele) = TS922IN: U1A og U1B er samme DIP-8-kapsel.
+- K1 = Standex-Meder SIL05-1C72-71D (1 Form C). HE3621A0510 er 1 Form A og
+  har ingen NC-kontakt.
+- Howland: R10 tager feedback efter R_comp (SHUNT_COM), R_comp = 10 Ω.
+- C1/C2 = 22 µF / 100 V MKP. C2's instrumentside returnerer til GND_SYS.
+- FORCE-side transientbeskyttelse: R47/R48 (4,7 Ω, 1 W puls), D11/D12
+  (1N4007) og beskyttelsesskinne V_CLAMP (R43, C30 = 470 µF, D13 P6KE6.8A).
+- Open-lead: LM393-vindue ±0,90 V med korrekt aktiv-lav logik (FAULT_N),
+  der via Q3 og ny analog afbryder U9 (74HC4053N) slukker eksitationen.
+  Den gamle Q3-klemning af FORCE_NODE er udgået.
+- C14 = 100 pF (10 nF gav en pol ved 1061 Hz og 13,7 % gain-tab).
+- D6 = P6KE6.8A (THT-krav), D_ESD1–4 = P6KE43CA (bidirektionel).
+
+1. SYSTEMOVERSIGT OG INDUSTRIELLE DESIGNPRINCIPPER
+--------------------------------------------------------------------------------
+Dette dokument beskriver hardwarearkitekturen for et håndholdt/bænkebaseret
+4-leder (Kelvin) AC milliohmmeter konstrueret med Through-Hole (THT)
+komponenter og standardmoduler. Instrumentet er designet til måling af
+indre modstand (ESR/IR) i batterier op til 36 V DC samt lavohmige komponenter
+fra 0,01 mΩ (10 µΩ) til 200 Ω med høj repeterbarhed og galvanisk sikkerhed.
+
+Benchmark-specifikationer (overgår kommercielle referenceinstrumenter):
+- Opløsning: 0,01 mΩ (10 µΩ) i lavt område (0,01 mΩ - 2,0000 Ω).
+- Nøjagtighed (efter kalibrering): ±(0,05 % af måling + 3 counts).
+- Eksitation: 1,000 kHz (976,56 Hz fra Timer1 LUT), nominel fuldskala-værdi
+  0,0707 Vp (50,0 mV RMS) og absolut grænse maks. 0,100 Vp over DUT i alle
+  tilstande (THD < 1 % efter 2.-ordens lavpasfilter).
+- Galvanisk isolation: 2500 Vrms mellem DUT/instrument og PC-SCPI.
+- Temperaturstabilitet: < ±15 ppm/°C (via præcisionsmodstande, ekstern
+  reference, dynamisk VCC-kompensation via VREF_2V5 og firmware-
+  temperaturkompensation via sensor U7/DS18B20).
+
+Designet overholder følgende industrielle praksisser:
+- IEC 61010-1 (Sikkerhedskrav til elektrisk måleudstyr): Fuldt galvanisk
+  adskilt SCPI-kommunikationsinterface minimerer risikoen for jordsløjfer
+  mellem PC og måleobjekt (DUT - Device Under Test).
+- IEEE 1188 / IEC 61960 (Batteriteststandarder): Anvender 1 kHz AC
+  eksitationsstrøm for at isolere den ohmske elektrolyt-/kontaktmodstand fra
+  langsomme elektrokemiske diffusionsprocesser og kapacitiv reaktans.
+- Kelvin 4-leder topologi: Adskiller strømførende (FORCE) og spændings-
+  målende (SENSE) ledere for at fjerne kontakt- og ledningsmodstand fra
+  selve spændingsmålingen.
+
+2. OVERORDNET BLOKDIAGRAM (ASCII)
+--------------------------------------------------------------------------------
+
+  [USB-C Oplader]
+         |
+         v
+  +--------------+     +-------------+     +--------------+
+  | MOD4: TP4056 |---->| BAT1: 1S    |---->| SW1 & MOD5:  |
+  | BMS & Lader  |     | Li-Ion 3,7V |     | MT3608 7,2V  |
+  +--------------+     +-------------+     +--------------+
+                                                  |
+                                                  v (LC: L1 47µH + R_d + C_LC)
+  +---------------------------------------------------------------+
+  | VR1: L7805CV (+5,0V) + TVS (P6KE6.8A) & VR2: LM4040AIZ-2.5     |
+  +---------------------------------------------------------------+
+         |                        |                     |
+         | (Digital 5V)           | (Analog 5V/2,5V)    | (Isoleret 5V)
+         v                        |                     v
+  +--------------+                |              +--------------+
+  | MOD1:        |  UART (TX/RX)  |              | U6: ADuM1201 |
+  | Arduino Nano |================|=============>| Isolator &   |--> [PC SCPI]
+  | (ATmega328P) |                |              | MOD6 USB-TTL |
+  +--------------+                |              +--------------+
+     |    |    |                  |
+     |    |    +--- I2C Bus ------|------------> [MOD3: OLED 128x64]
+     |    |         (SDA/SCL)     |
+     |    |                       |
+     |    | (D9: 31,25kHz PWM)    | (D4: Range)
+     |    v                       v
+     |  +-------------------+   +-------------------+
+     |  | U1A: 2. Ordens    |-->| U9 + U1B: Howland |
+     |  | 1 kHz Lavpasfilter|   | (TS922IN) + K1    |
+     |  +-------------------+   +-------------------+
+     |                                    |
+     |                                    v (25 mA / 0,25 mA RMS, <= 0,1 Vp)
+     |                          +-------------------+
+     |                          | C1,C2 22µF MKP    |
+     |                          | R47/48 D11/12 U8  |
+     |                          +-------------------+
+     |                                    |
+     |                                    v
+     |                          +-------------------+
+     |                          |  J1: 4-LEDER DUT  | (Max 36V DC, P6KE43CA)
+     |                          |  (Batteri / R_x)  |
+     |                          +-------------------+
+     |                                    |
+     |                                    v
+     |                          +-------------------+
+     |                          | C3, C4 (100V MKP) |
+     |                          | R3, R4 + D1..D4   |
+     |                          | 36V DC Beskyttelse|
+     |                          +-------------------+
+     |                                    |
+     |                                    v
+     |                          +-------------------+
+     |                          | U2, U3: INA (21x) |
+     |                          | + Trin 2 (1,5x)   |
+     |                          | Total Gain: 31,5x |
+     |                          +-------------------+
+     |                                    |
+     | (D10/OC1B: 1 kHz Sync)             v
+     |  +-------------------+   +-------------------+
+     +->| U5: 74HC4053N     |<--| U4A: Inverter     |
+        | Lock-In Demod.    |   | (-1x omkring VREF)|
+        +-------------------+   +-------------------+
+                  |
+                  v (Lavpasfilter 4,82 Hz: R22, C15->GND_SYS)
+        +-------------------+
+        | MOD2: ADS1115     |--- I2C Bus ------> [MOD1: Arduino Nano]
+        | 16-bit Diff. ADC  |
+        +-------------------+
+
+3. DETALJERET BLOKBESKRIVELSE OG MATEMATIK
+--------------------------------------------------------------------------------
+
+3.1 BLOK 1: STRØMFORSYNING, BATTERISTYRING OG VIRTUEL JORD
+--------------------------------------------------------------------------------
+Komponenter: MOD4 (TP4056 + DW01A), BAT1 (1S Li-Ion), SW1, MOD5 (MT3608),
+             VR1 (L7805CV), VR2 (LM4040AIZ-2.5), U4B (MCP6022), D6 (P6KE6.8A
+             TVS på VCC_5V, DO-15 THT), C5-C10, C11_ISO, R23, LC-filter (L1 = 47 µH,
+             DCR < 0,5 Ω, I_sat > 300 mA + R_damp = 1,5 Ω dæmpningsmodstand +
+             C_LC = 10 µF lav-ESR elektrolyt + C_LC_100nF = 100 nF X7R),
+             C_VR2_1 (100 nF) og C_VR2_2 (10 µF) over VR2.
+
+Designvalg og begrundelse:
+Et 1S Li-Ion batteri har en nominel spænding på 3,7 V (3,0 V til 4,2 V).
+For at opnå høj dynamik i op-amps og sikre stabil 5,0 V logik samt sikker
+dropout-margin ned til -20 °C, hæves batterispændingen først via en step-up
+konverter (MOD5, MT3608) til 7,2 V (rettet fra 6,8 V). Da switch-mode
+konvertere typisk switcher ved ca. 1,2 MHz med 50-100 mVpp rippel, og
+L7805CV's PSRR falder til ~20-30 dB ved 1,2 MHz, indsættes et specifikt
+LC-støjfilter bestående af L1 = 47 µH (radial spole, DCR < 0,5 Ω, I_sat >
+300 mA) og C_LC = 10 µF lav-ESR elektrolyt (med R_damp = 1,5 Ω dæmpnings-
+modstand for at undgå ringing ved belastningstransienter) parallelt med
+C_LC_100nF = 100 nF keramisk X7R (resonansfrekvens ~7,34 kHz, giver > 40 dB
+praktisk dæmpning ved 1,2 MHz) mellem MOD5 og VR1. Efter LC-filteret giver
+VR1 (L7805CV, PSRR > 60 dB ved 1 kHz) en støjsvag +5,00 V forsyningsskinne
+(< 5 mVpp rippel).
+
+En TVS-diode D6 (P6KE6.8A, DO-15 THT, standoff 5,8 V – erstatter SMD-typen
+SMBJ5.0A pga. THT-kravet HW-ENV-035) placeres mellem VCC_5V og GND_SYS
+for at absorbere indgangstransienter, der klemmes gennem D1/D3 (da L7805CV
+ikke kan synke strøm tilbage i regulatoren).
+
+Da systemet anvender enkeltforsyning (+5,0 V og GND_SYS), etableres en
+lavimpedant virtuel jord (VREF = 2,500 V) via shuntreferencen VR2
+(LM4040AIZ-2.5, ±0,1 %) bufret af spændingsfølgeren U4B. Direkte over VR2
+(VREF_RAW til GND_SYS) placeres 100 nF + 10 µF afkobling for at filtrere
+bredbåndsstøj før bufferen U4B (LM4040 tåler enhver kapacitiv last).
+VR2's TO-92-benfordeling (TI SNOS633N, tabel 4-1, set fra bunden): ben 1 =
+'*' (skal flyde eller forbindes til anoden), ben 2 = katode (VREF_RAW),
+ben 3 = anode (GND_SYS). Ben 1 forbindes til GND_SYS, som TI anbefaler ved
+højfrekvent switch-støj (MT3608 på samme print). Ved montering skal husets
+flade side vende som vist i silketrykket.
+
+For præcis måling af VCC_5V (kompensation af L7805CV's -220 ppm/°C drift)
+udnyttes den eksterne præcisionsreference VREF_2V5 direkte via en 2:1
+spændingsdeler eller direkte på en ledig ADC-indgang (A0), så målingen ikke
+afhænger af ATmega328P's interne 1,1 V bandgap (±10 % tolerance). I netlisten
+forbindes MOD1.A0 direkte til VREF_2V5 (VCC = 2,500 V · 1023 / ADC_A0).
+
+Matematiske forhold:
+- Bias-strøm gennem VR2 (LM4040):
+  I_ref = (VCC_5V - VREF) / R23 = (5,00 V - 2,50 V) / 2200 Ohm = 1,14 mA
+  (Ligger optimalt inden for LM4040's arbejdsområde på 0,1 mA til 15 mA).
+- Dropout-margin på VR1 (L7805CV ved 85 mA):
+  V_in = 7,2 V ± 5 % -> min. 6,84 V. Headroom = 6,84 V - 5,00 V = 1,84 V
+  (typisk dropout ved 85 mA er 1,0-1,5 V; sikker margin også ved kulde).
+- Regulator effekttab ved fuld last (I_sys ca. 85 mA):
+  P_loss = (V_RAW_7V2 - VCC_5V) * I_sys = (7,2 V - 5,0 V) * 0,085 A = 0,187 W
+  (Stadig under 0,20 W-kravet; kræver ingen køleplade på TO-220 huset).
+- LC-filterets resonansfrekvens (f_0):
+  f_0 = 1 / (2 * pi * sqrt(47e-6 * 10e-6)) ≈ 7,34 kHz.
+
+3.2 BLOK 2: GALVANISK ISOLERET SCPI-KOMMUNIKATION
+--------------------------------------------------------------------------------
+Komponenter: MOD1 (Arduino Nano UART), U6 (ADuM1201ARZ), MOD6 (USB-TTL).
+
+Designvalg og begrundelse:
+Ved måling på jordforbundne batterisystemer (f.eks. køretøjer eller UPS-
+anlæg) vil en direkte USB-forbindelse til en jordforbundet PC skabe en
+kortslutning via GND_SYS. U6 (ADuM1201) anvender magnetisk kobling (iCoupler)
+til at isolere TX- og RX-linjerne med op til 2500 Vrms isolation. MOD6
+forsynes udelukkende fra PC'ens USB-bus, mens instrumentsiden forsynes fra
+VCC_5V. (Pin 1 = VDD1, Pin 2 = VOA, Pin 3 = VIB, Pin 4 = GND1, Pin 5 = GND2,
+Pin 6 = VOB, Pin 7 = VIA, Pin 8 = VDD2).
+
+3.3 BLOK 3: 1 KHZ EKSITATIONSGENERATOR OG HOWLAND STRØMPUMPE
+--------------------------------------------------------------------------------
+Komponenter: MOD1 (D9, D4, D2, D5), U1 (TS922IN – både U1A og U1B, da de
+             er samme DIP-8-kapsel; rail-to-rail, 80 mA), K1 (5 V SIL
+             reed-relæ 1 Form C, Standex-Meder SIL05-1C72-71D), R1, R2,
+             R7-R12, R_comp (10 Ω isolationsmodstand inde i feedback-
+             sløjfen), C_fb (15 pF fra U1.7 til U1.6), R_snub (100 Ω) +
+             C_snub (100 nF) til GND_SYS, C16 (tidl. C11_F), C12, samt
+             open-lead eksitationsafbryder: U8 (LM393), R45 (10 kΩ),
+             R_cl1–R_cl4 (tærskel VREF_2V5 ± 0,90 V), R_cl_pu, R_cl_b,
+             Q3 (BC337), R44, R46, D14 (1N4148), U9 (74HC4053N) og C29.
+
+Designvalg og begrundelse:
+Arduino Nano (ATmega328P) mangler en intern DAC. Timer1 konfigureres til Fast
+PWM ved 31,25 kHz, og via en 32-punkts sinus-opslagstabel genereres en 976,56 Hz
+(nominelt 1 kHz) sinuskurve. U1A udgør et 2.-ordens Sallen-Key lavpasfilter,
+der undertrykker 31,25 kHz bærebølgen med over 50 dB (THD < 1 % efter filter).
+
+U1B er konfigureret som en forbedret Howland-strømpumpe. Da 25,0 mA RMS svarer
+til en spidsstrøm på I_peak = 25 mA * sqrt(2) = 35,36 mA (samt feedback- og
+snubberstrøm), overstiger dette MCP6022's typiske kortslutningsstrøm (~30 mA).
+Derfor anvendes TS922IN (rail-to-rail, 80 mA, 2,7–12 V) i hele U1. Da U1A
+og U1B er to halvdele af samme DIP-8-kapsel, kan de ikke være forskellige
+op-amp-typer; NJM4556AD er fravalgt, fordi den ikke er rail-to-rail og har
+for lille udgangssving ved 5 V.
+
+Ved brug af 0,1 % præcisionsmodstande (R7-R10 = 10,0 kOhm, lav tempco <=
+15 ppm/°C) sikres en høj udgangsimpedans (Z_out > 500 kOhm ved 1 kHz). Ved
+lavere frekvenser og transienter falder Z_out pga. op-amp'ens open-loop gain,
+og C1/C2 (22 µF) udgør en kapacitiv last. Derfor indsættes en isolations-
+modstand R_comp (10 Ω) mellem U1.7 og K1.COM, hvor R10 tager DC-feedback
+EFTER R_comp (net SHUNT_COM), mens C_fb (15 pF) går fra U1.7 direkte til
+U1.6 (-IN_B) – klassisk "in-loop isolation". Dermed indgår R_comp ikke i
+shunten (I = V_in / R11). Rev. 2.4 tog feedback før R_comp, hvilket gav
+I = 0,500 V / (22 + 20) Ω = 11,9 mA i stedet for 25,0 mA. En RC-snubber
+(100 Ω + 100 nF) fra U1.7 til GND_SYS sikrer yderligere fasemargin.
+
+Relæ K1 (Standex-Meder SIL05-1C72-71D, 1 Form C, KiCad-pinout: pin 5=COIL+,
+pin 3=COIL-, pin 7=COM, pin 1=NO, pin 2=NC; spole 5 V / 500 Ω = 10 mA,
+sikkert under D4's 20 mA / 40 mA abs. maks.) skifter mellem R11 og R12.
+HE3621A0510 fra rev. 2.4 er et 1 Form A-relæ uden NC-kontakt og kan ikke
+bruges. Form C-reed-relæer har typisk 100–150 mΩ kontaktmodstand; den sidder
+i serie med R11 (20 Ω), indgår i den samlede skala og kalibreres ud ved
+CAL:VAL. Feedbacken tages fra K1.COM-siden, så kontakten ligger i shunten.
+
+Matematiske forhold:
+- Lavpasfilterets knækfrekvens (f_c):
+  f_c = 1 / (2 * pi * sqrt(R1 * R2 * C16 * C12))
+  Med R1 = R2 = 10 kOhm og C16 = C12 = 10 nF:
+  f_c = 1 / (2 * 3,1416 * 10000 * 10e-9) = 1591,5 Hz.
+- Howland udgangsstrøm (I_out) som funktion af indgangsspænding (V_in_ac):
+  Når R7 = R8 = R9 = R10 = 10 kOhm:
+  I_out = V_in_ac / R_shunt
+- Område 1 (Lavt område: 0,01 mOhm - 2,0 Ohm, K1 = NC -> R11 = 20,0 Ohm):
+  Ved V_in_ac = 0,500 V RMS (±0,5 %):
+  I_test_low = 0,500 V / 20,0 Ohm = 25,0 mA RMS (0,025 A, I_peak = 35,36 mA).
+  Spændingsfald ved 0,1 mOhm: V_dut = 0,025 A * 0,0001 Ohm = 2,50 uV RMS.
+  Spændingsfald ved 2,0 Ohm:  V_dut = 0,025 A * 2,0 Ohm    = 50,0 mV RMS
+  (= 0,0707 Vp beregnet fuldskala-værdi, sikkert under absolut grænse på
+  maks. 0,100 Vp).
+- Område 2 (Højt område: 2,0 Ohm - 200 Ohm, K1 = NO -> R12 = 2,00 kOhm):
+  Ved V_in_ac = 0,500 V RMS (±0,5 %):
+  I_test_high = 0,500 V / 2000 Ohm = 0,250 mA RMS (250 uA).
+  Spændingsfald ved 2,0 Ohm:   V_dut = 0,00025 A * 2,0 Ohm   = 0,50 mV RMS.
+  Spændingsfald ved 200 Ohm:   V_dut = 0,00025 A * 200 Ohm   = 50,0 mV RMS
+  (= 0,0707 Vp beregnet fuldskala-værdi, sikkert under absolut grænse på
+  maks. 0,100 Vp).
+- Howland-compliance i lavt område (C1 = C2 = 22 µF, Xc = 7,41 Ω):
+  |Z| = |R_comp + R11 + R_K1 + R_dut + R47 + R48 - j*2*Xc|
+      = |10 + 20 + 0,15 + 2,1 + 4,7 + 4,7 - j14,8| = 44,2 Ohm
+  V_out_peak = 35,36 mA * 44,2 Ohm = 1,56 Vp omkring VREF (TS922IN har
+  ca. 2,0 Vp til rådighed ved 35 mA på 5 V; rev. 2.4 krævede 2,82 Vp).
+- Open-lead eksitationsafbryder (konkret kredsløb, erstatter Q3-klemmen):
+  U8 (LM393) overvåger FORCE_NODE via R45 (10 kΩ, begrænser indgangsstrøm
+  ved transienter) mod tærsklerne TH_HI = 3,399 V og TH_LO = 1,601 V
+  (VREF_2V5 ± 0,899 V; R_cl1 = R_cl4 = 17,8 kΩ, R_cl2 = R_cl3 = 10,0 kΩ).
+  TH_HI ligger under LM393's common-mode-grænse (VCC - 1,5 V = 3,5 V).
+  Komparator A (+IN = TH_HI, -IN = FORCE_SENSE) og B (+IN = FORCE_SENSE,
+  -IN = TH_LO) trækker begge lavt ved fejl, så den fælles open-collector-
+  udgang FAULT_N (pull-up R_cl_pu = 10 kΩ) bliver lav ved fejl A ELLER B.
+  (Rev. 2.4's kobling gav logisk AND og kunne aldrig udløse.)
+  Normal drift: maks. 0,66 Vp på FORCE_NODE (lavt område, R_dut = 2,1 Ω)
+  og 0,08 Vp (højt område) – ingen udløsning. Ved åbne prober mætter
+  Howland-trinnet inden for 1/4 periode (< 0,3 ms) -> FAULT_N lav -> Q3
+  slukker -> EXC_OFF (pull-up R44) høj -> U9's Y-kanal skifter Howland-
+  indgangen (R7) fra LPF_OUT til VREF_2V5 -> I_out = 0. U9's Z-kanal ligger
+  permanent i R9-grenen, så begge Howland-grene får samme Ron (~70 Ω),
+  og broens balance bevares (gain -0,7 %, kalibreres med CAL:VAL).
+  FAULT_N meldes desuden til MOD1 D2 (INT0) for firmware-lås, og MOD1 D5
+  (EXC_EN) kan slukke eksitationen ved at trække Q3's basis lav via D14.
+  Responstid < 1 ms (sikker margin til HW-SAF-018 på <= 0,100 Vp i maks.
+  10 ms). Spændingen over FORCE-terminalerne går derefter mod 0 V.
+
+3.4 BLOK 4: 36V DC INDGANGSBESKYTTELSE OG AC-KOBLING
+--------------------------------------------------------------------------------
+Komponenter: J1 (Kelvin stik), C1/C2 (22 uF / 100V MKP, FORCE), C3/C4
+             (4,7 uF / 100V MKP, SENSE), R_bias_F1/R_bias_F2 (1 MΩ DC-bias
+             på FORCE+/FORCE- DUT-side), R3, R4 (220 Ohm), R5, R6 (100 kOhm),
+             D1-D4 (1N5819 Schottky), D6 (P6KE6.8A TVS på VCC_5V), FORCE-
+             beskyttelse R47/R48 (4,7 Ω, 1 W puls), D11/D12 (1N4007), R43
+             (47 Ω), C30 (470 µF / 16 V), D13 (P6KE6.8A), samt THT ESD-
+             beskyttelse D_ESD1–D_ESD4 (P6KE43CA bidirektionel, standoff
+             36,8 V / clamp ~59 V).
+
+Designvalg og begrundelse:
+Ved tilslutning til et opladet batteri (op til 36 V DC) fungerer C1-C4 som
+DC-blokering. C1/C2 er øget til 22 µF for at give Howland-trinnet tilstrække-
+lig compliance (se 3.3); C3/C4 på de højohmige sense-linjer er 4,7 µF.
+Polypropylen filmkondensatorer (MKP) er upolære og valgt pga.
+ultralav dielektrisk absorption og lav ESR. For at forhindre at C1's og C2's
+DUT-side flyder DC-mæssigt (lækstrømsdrift), forbindes 1 MΩ modstande
+(R_bias_F1, R_bias_F2) fra C1.2 og C2.2 til VREF_2V5. Dette medfører en maks.
+kontinuerlig DC-belastning på et 36 V batteri på ca. (36 V - 2,5 V) / 1 MΩ =
+33,5 µA.
+
+DUT'en flyder omkring VREF_2V5 via de to 1 MΩ-modstande, så FORCE+ og FORCE-
+ligger hhv. ca. +20,5 V og -15,5 V mod GND_SYS ved 36 V. Derfor anvendes
+bidirektionelle P6KE43CA som D_ESD1–4 (en unidirektionel P6KE43A på den
+negative linje ville lede i lederetningen og lægge hele 36 V over den anden
+TVS uden margin). C2's instrumentside returnerer til GND_SYS via R48 – ikke
+til VREF_2V5 – så U4B (MCP6022, ~30 mA) ikke skal levere de 35 mA peak
+returstrøm, og så ladestrømme ved tilslutning går direkte til jordplanet.
+
+I tilslutningsøjeblikket opstår en transient strømpuls, mens kondensatorerne
+oplades til batterispændingen. Seriemodstandene R3 og R4 begrænser
+spidsstrømmen, mens Schottky-dioderne D1-D4 klemmer spændingen på op-amp
+indgangene til maks. +5,3 V og -0,3 V. TVS-dioden D6 (P6KE6.8A) på VCC_5V
+absorberer den positive transientstrøm, så L7805CV ikke tager skade. R5 og R6
+fastholder DC-arbejdspunktet på VREF_2V5.
+
+FORCE-siden (ny i rev. 2.5): Ved tilslutning lades C1 og C2 i serie op til
+batterispændingen. Ladestrømmen begrænses af R47 (C1 -> FORCE_NODE) og R48
+(C2 -> GND_SYS). D11 (1N4007) klemmer FORCE_NODE til beskyttelsesskinnen
+V_CLAMP, og D12 (1N4007) klemmer til GND_SYS. V_CLAMP er en separat skinne:
+C30 (470 µF) forspændt til 5 V via R43 (47 Ω) fra VCC_5V og sikret af D13
+(P6KE6.8A). Ladningen havner i C30 i stedet for i VCC_5V. 1N4007 er valgt
+frem for 1N5819 pga. nA-lækstrøm, som ellers ville stjæle af de 250 µA i
+højt område, og pga. IFSM = 30 A.
+
+Matematiske forhold:
+- Reaktans af koblingskondensatorerne ved 1 kHz:
+  C3/C4: X_c = 1 / (2 * pi * f * C) = 1 / (2 * 3,1416 * 1000 * 4,7e-6) = 33,86 Ohm.
+  C1/C2: X_c = 1 / (2 * 3,1416 * 976,56 * 22e-6) = 7,41 Ohm.
+  (Da sense-indgangens impedans er R5 || R6 = 100 kOhm, er signaltabet gennem
+  C3 og C4 under 0,03 % og dermed negligibelt).
+- Maksimal transient klemstrøm ved tilslutning til 36 V DC batteri:
+  I_peak = (V_bat_max - VCC_5V) / R3 = (36 V - 5 V) / 220 Ohm = 140,9 mA.
+  (1N5819 tåler en kontinuerlig strøm på 1 A og spidsstrøm på 25 A, og
+  tidskonstanten tau = R3 * C3 = 220 * 4,7e-6 = 1,03 ms, så pulsen er
+  overstået på under 5 ms).
+- FORCE-side ladestrøm ved tilslutning til 36 V DC:
+  I_peak = (36 V - 5 V - 1 V) / (R47 + R48) = 30 V / 9,4 Ohm = 3,2 A
+  tau = 9,4 Ohm * (22 uF / 2) = 0,10 ms; ladning Q = 11 uF * 36 V = 0,40 mC.
+  Stigning på V_CLAMP: dV = 0,40 mC / 470 uF = 0,84 V (VCC_5V belastes med
+  maks. 0,84 V / 47 Ohm = 18 mA). 1N4007 IFSM = 30 A; energi i R47/R48 ca.
+  3,6 mJ pr. modstand (pulsbestandig 1 W).
+
+3.5 BLOK 5: INSTRUMENTATIONSFORSTÆRKER OG ANALOG LOCK-IN DETEKTOR
+--------------------------------------------------------------------------------
+Komponenter: U2, U3, U4A (MCP6022, +IN_A på VREF_2V5), U5 (74HC4053N),
+             MOD2 (ADS1115), R13-R22, R24, R_bias_U3B (100 kΩ fra U3.5 til
+             VREF_2V5), C13, C14 (100 pF C0G), C15,
+             C_emi (100 pF C0G mellem AMP_IN_POS og AMP_IN_NEG mod RF-støj).
+
+Designvalg og begrundelse:
+MCP6022 er valgt pga. dens lave indgangsspændingsstøj (8,7 nV/sqrt(Hz)) og
+høj Gain-Bandwidth Product (GBW = 10 MHz), hvilket sikrer minimal fasefejl ved
+1 kHz. Forstærkningen er delt i to trin for at bevare båndbredden. Efter
+AC-koblingskondensatoren C13 sikres DC-arbejdspunktet på U3.5(+IN_B) med
+R_bias_U3B = 100 kΩ til VREF_2V5 (rettet fra flydende indgang). En 100 pF C0G
+kondensator (C_emi) placeres mellem AMP_IN_POS og AMP_IN_NEG for at dæmpe
+RF-interferens (IEC 61000-4-3, 3 V/m). C_emi's reaktans ved 1 kHz er ca.
+1,6 MΩ, hvilket er højt mod R5/R6 = 100 kΩ (påvirkning < 0,1 %, verificeres
+i TST-HW-005).
+
+Da ADS1115 har en maksimal samplefrekvens på 860 SPS, kan den ikke sample
+1 kHz signalet direkte (Nyquist-kriteriet kræver > 2000 SPS). Derfor udføres
+den fasefølsomme detektion (Lock-In) analogt før ADC'en ved hjælp af U4A
+(inverter) og U5 (74HC4053N analog multiplexer), der styres synkront fra
+Arduino D10 (hardware OC1B). De ubrugte kontrolindgange på U5 (ben 9/C og
+ben 10/B) forbindes direkte til GND_SYS for at undgå CMOS-tærskelfejl og
+oscillationer. Kun de ubrugte signalben (Y0, Y1, Z0, Z1) forbindes til
+VREF_2V5.
+
+Udgangsfilterets kondensator C15 (3,3 µF) forbindes mellem ADC_SIG_IN og
+GND_SYS (ikke VREF_2V5), så AC-strømme i filteret ikke forstyrrer den
+virtuelle jord. En separat 100 nF afkobling sættes fra MOD2.AIN1 til GND_SYS.
+
+Korrektion vedr. 50/60 Hz støjundertrykkelse (ADS1115 sinc-filter):
+Ved 16 SPS ligger ADS1115's digitale sinc-nulpunkter ved multipla af 16 Hz
+(16, 32, 48, 64 Hz) og IKKE præcist på 50 Hz og 60 Hz. Netstøjsundertrykkelsen
+opnås i stedet ved kombinationen af det analoge 4,82 Hz lavpasfilter (~20–22 dB
+ved 50/60 Hz) samt Lock-In demodulatoren, der skifter 50/60 Hz ud til sidebånd
+omkring 950/1050 Hz, hvor det analoge filter dæmper ~46 dB. Ved skift til
+8 SPS forbedres dæmpningen ved 48/56 Hz yderligere.
+
+Matematiske forhold:
+- Trin 1: 3-Op-Amp Instrumentationsforstærker (U2A, U3A, U2B):
+  Gain_1 = 1 + (2 * R13 / R17) = 1 + (2 * 10000 / 1000) = 21,0 V/V.
+- Trin 2: Non-inverting AC-forstærker (U3B):
+  Gain_2 = 1 + (R19 / R19B) = 1 + (15000 / 30000) = 1,50 V/V.
+  (R19B.1 til STAGE2_FB, R19B.2 til VREF_2V5). C14 = 100 pF over R19 giver
+  en pol ved 106 kHz (Gain_2 ved 976,6 Hz = 1,49996). Rev. 2.4's 10 nF gav
+  en pol ved 1061 Hz og Gain_2 = 1,30 ∠-11°.
+  Bemærk: INA-udgangen = 21 * (AMP_IN_NEG - AMP_IN_POS), dvs. fasen er vendt
+  180°; dette håndteres af CAL:PHAS.
+- Samlet AC-forstærkning (Gain_total):
+  Gain_total = Gain_1 * Gain_2 = 21,0 * 1,50 = 31,50 V/V (29,97 dB).
+- Lock-In demodulator DC-udgangsspænding (V_dc_out):
+  For en ren sinuskurve med RMS-værdi V_in_rms og fasefejl theta = 0 grader:
+  V_peak = V_in_rms * sqrt(2)
+  V_dc_out = (2 / pi) * V_peak * Gain_total
+  V_dc_out = (2 / 3,1416) * 1,4142 * 31,50 * V_in_rms = 28,36 * V_in_rms.
+- Støjbudget (input-referred over 4,82 Hz Lock-In båndbredde):
+  MCP6022 spændingsstøj: 8,7 nV/√Hz * √4,82 Hz ≈ 19,1 nV RMS.
+  Modstandsstøj (R17 = 1 kΩ): ~4 nV/√Hz * √4,82 Hz ≈ 8,8 nV RMS.
+  Samlet indgangsrelateret støj (RMS): ~21 nV RMS (~0,84 % af 2,5 µV ved
+  0,1 mΩ før digital midling). Efter 3-punkts median + EMA (alfa = 0,25)
+  reduceres støjen med ca. 2-3x, hvilket giver stabil aflæsning ned til
+  0,01 mΩ-opløsning.
+- Systemopløsning i ADS1115 (PGA = +/- 0,256 V, 16-bit signed -> 1 LSB = 7,8125 uV):
+  Ved R_dut = 0,1 mOhm (Lavt område, V_dut = 2,50 uV RMS):
+  V_dc_out = 28,36 * 2,50 uV = 70,90 uV DC.
+  ADC-værdi = 70,90 uV / 7,8125 uV = 9,08 counts (opløsning ca. 0,011 mOhm/LSB).
+  Ved R_dut = 2,0 Ohm (Lavt område, V_dut = 50,0 mV RMS):
+  V_dc_out = 28,36 * 50,0 mV = 1,418 V DC (Måles med ADS1115 PGA = +/- 2,048 V).
+- Udgangs-lavpasfilter (R22 = 10 kOhm, C15 = 3,3 uF):
+  f_c_out = 1 / (2 * pi * 10000 * 3,3e-6) = 4,82 Hz.
+
+4. PCB-LAYOUT OG EMC-KRAV (INDUSTRIEL PRAKSIS)
+--------------------------------------------------------------------------------
+For at opnå fuld nøjagtighed ved 0,01 mOhm - 0,1 mOhm skal følgende
+layoutregler følges under montage på hulprint eller PCB:
+1. Galvanisk isolationsafstand (Creepage/Clearance): Der skal holdes mindst
+   4,0 mm fysisk luft- og krybeafstand under U6 (ADuM1201) mellem ben 1-4
+   (instrumentside) og ben 5-8 (PC-side). Ingen kobberbaner må krydse denne
+   zone.
+2. Kelvin-stjernepunkt: FORCE+ og SENSE+ må først forbindes fysisk helt ude i
+   måleklemmen. Samles de på printet, indgår ledningsmodstanden direkte i
+   målingen (1 meter 0,75 mm2 kobberledning udgør ca. 23 mOhm).
+3. Afkobling: Keramiske 100 nF kondensatorer (C5-C8, C9_U5, C10_U6, C11_ISO,
+   C28, C29) placeres maksimalt 5 mm fra forsyningsbenene på alle IC'er
+   (U1-U4, U5, U6 VDD1, U6 VDD2, U8 og U9). C9/C10 er VR1's elektrolytiske
+   ind-/udgangskondensatorer (10 µF).
+7. Surge-sløjfe: R47, R48, D11, D12 og C30 placeres tæt ved C1/C2 med korte,
+   brede (>= 0,5 mm) spor og direkte via til GND_SYS-planet (3,2 A peak).
+4. Skærmning og guard-ring: Ved SENSE+ og SENSE- anbefales jord-/VREF-guard-
+   spor for at minimere krybestrømme og 50 Hz kapacitiv kobling.
+5. EMC-testmål: ESD ±8 kV kontakt på J1 (IEC 61000-4-2 via P6KE43CA),
+   RF-immunitet 3 V/m (IEC 61000-4-3) og ledningsbåren immunitet
+   (IEC 61000-4-6).
+6. Temperaturkompensation: En temperaturføler U7 (DS18B20, ±0,5 °C, på D3
+   med 4,7 kΩ pull-up) placeres termisk koblet til R7-R12 og VR2:
+   temp_comp_factor = 1 + alpha * (T_measured - T_cal), hvor alpha ≈
+   15 ppm/°C (modstandsdrift). VCC_5V-drift (-220 ppm/°C) kompenseres
+   separat mod den eksterne reference VREF_2V5.
+
+5. ARCHITECTURE DECISION RECORDS (ADR) - HARDWARE
+--------------------------------------------------------------------------------
+
+ADR-001: Galvanisk isoleret SCPI-kommunikation via ADuM1201ARZ
+- Status:      GODKENDT (2026-12-17)
+- Sporbarhed:  HW-SAF-008, HW-SAF-009, HW-INT-010, EMC-SAF-031, TST-HW-002
+- Kontekst:    Ved måling på jordforbundne batterisystemer (køretøjer,
+               UPS-anlæg, industriskabe) med samtidig USB-tilslutning til en
+               PC opstår der risiko for kortslutning gennem jordsløjfer mellem
+               DUT's reference og PC'ens skyddede jord.
+- Beslutning:  UART-linjerne (D0/RX og D1/TX) mellem Arduino Nano (MOD1) og
+               USB-TTL-adapter (MOD6) isoleres galvanisk med ADuM1201ARZ
+               (2500 Vrms iCoupler, korrekt pinout: pin 2=VOA, 3=VIB, 6=VOB,
+               7=VIA). PC-siden forsynes udelukkende af USB-bussen,
+               instrumentsiden af VCC_5V. På PCB holdes >= 4,0 mm krybe-/
+               luftafstand under U6 uden kobberbaner.
+- Alternativer:
+  1. Direkte brug af Arduino Nanos USB-port (forkastet: høj risiko for
+     afbrænding af PC-USB og instrument ved jordforbundet DUT).
+  2. Optokoblere (6N137) (forkastet: højere strømforbrug og flere eksterne
+     komponenter end en integreret ADuM1201).
+- Konsekvenser:
+  (+) Fuld opfyldelse af IEC 61010-1 mod jordsløjfer.
+  (+) Ingen støjkobling fra PC'ens switch-mode USB-forsyning ind i analogdel.
+  (-) Kræver SOP8-til-DIP8-adapterkort for at bevare ren THT-montage.
+
+ADR-002: Hybrid strømforsyning (MT3608 7,2V + LC + L7805CV + TVS + LM4040AIZ-2.5)
+- Status:      GODKENDT (2026-12-17)
+- Sporbarhed:  HW-FUN-001..006, HW-PER-004, HW-PER-005, HW-PER-007, TST-HW-001
+- Kontekst:    1S Li-Ion (3,0–4,2 V) kan ikke levere stabil 5,00 V skinne
+               direkte. En ren switch-mode boost-konverter (MT3608) danner
+               typisk 50–100 mVpp højfrekvent rippel ved ~1,2 MHz.
+- Beslutning:  Batterispændingen løftes til 7,2 V med MT3608, filtreres gennem
+               LC-støjfilter (L1=47 µH, R_damp=1,5 Ω, C_LC=10 µF + C_LC_100nF)
+               og efterreguleres lineært til +5,00 V med L7805CV (PSRR > 60 dB
+               ved 1 kHz). TVS P6KE6.8A (THT) beskytter VCC_5V mod
+               klemtransienter.
+               Virtuel jord på 2,500 V skabes med LM4040AIZ-2.5 (±0,1 % +
+               100 nF/10 µF) bufret af U4B og bruges også til ekstern
+               VCC-kompensation.
+- Alternativer:
+  1. Ren MT3608 direkte på 5,0 V (forkastet: for høj rippel/støj).
+  2. 6,8 V input til L7805CV (forkastet: for lille dropout-margin i kulde).
+  3. Intern 1,1 V bandgap (forkastet: ±10 % tolerance).
+- Konsekvenser:
+  (+) Rippel på VCC_5V holdes under 5 mVpp, og TVS beskytter mod back-feeding.
+  (+) Effekttab i L7805CV er 0,187 W ved 85 mA (under 0,20 W uden køleplade).
+  (-) En smule lavere batterivirkningsgrad end ren SMPS (acceptabelt).
+
+ADR-003: Analog lock-in demodulator (U4A + 74HC4053N) før 16-bit ADS1115
+- Status:      GODKENDT (2026-12-17)
+- Sporbarhed:  HW-FUN-027, HW-FUN-028, HW-PER-029, HW-PER-030, TST-HW-005
+- Kontekst:    ADS1115 har maks. 860 SPS og kan derfor ikke digitalisere et
+               1 kHz AC-signal direkte (Nyquist kræver > 2000 SPS).
+- Beslutning:  Signalet demoduleres analogt før ADC'en ved at skifte mellem
+               +1x (U3B) og -1x (U4A) med 74HC4053N styret synkront fra D10
+               (OC1B). U5.9(C) og U5.10(B) lægges til GND_SYS. Udgangen
+               filtreres ved 4,82 Hz (R22, C15 til GND_SYS) og samples ved
+               16 SPS (evt. 8 SPS for højere 50 Hz dæmpning).
+- Alternativer:
+  1. Hurtig ekstern SPI-ADC + digital DFT/FFT på ATmega328P (forkastet).
+  2. Passiv diode-ensretter (forkastet: diodetærskel ødelægger µV-målinger).
+- Konsekvenser:
+  (+) Høj netstøjsundertrykkelse via Lock-In sidebåndsforskydning + LPF.
+  (+) Måler direkte den reelle modstand (ESR = Z * cos(theta)).
+  (-) Kræver software-kalibrering af fase-offset (CAL:PHAS 0..16383).
+
+ADR-004: THT MCP6022-I/P i 2-trins INA (31,5x) + Højstrøms Howland-buffer
+- Status:      GODKENDT (2026-12-17)
+- Sporbarhed:  HW-ENV-024, HW-FUN-025, HW-FUN-026, HW-ENV-035
+- Kontekst:    Kravet om ren 5 V single-supply og Through-Hole (THT) DIP-huse
+               begrænser udvalget af lavstøjs instrumentationsforstærkere, og
+               25 mA RMS (35,36 mA peak) overstiger MCP6022's ~30 mA grænse.
+- Beslutning:  Opbyg 3-op-amp INA (Gain = 21x) + non-inverting Trin 2
+               (Gain = 1,5x, AC-koblet via C13, DC-bias R_bias_U3B=100 kΩ til
+               VREF_2V5, R19B.2 til VREF_2V5, C14 = 100 pF) med MCP6022-I/P
+               og TS922IN i hele U1 (Sallen-Key + Howland, samme kapsel) med
+               15 pF C_fb og R_comp = 10 Ω inde i feedbacksløjfen.
+- Alternativer:
+  1. INA128P / AD620AN (forkastet pga. højere strømforbrug og mindre
+     headroom ved 5 V single-supply).
+  2. SMD OPA2376 / INA826 (forkastet: bryder med THT-kravet).
+- Konsekvenser:
+  (+) Bred båndbredde, lav indgangsstøj og > 70–80 mA uden V_BE-offset.
+  (+) Nem service og udskiftning i DIP-8 sokler.
+  (-) Kræver matchede 0,1 % præcisionsmodstande (R13–R16B) for høj CMRR.
+
+ADR-005: 100 V MKP AC-kobling, DC-bias, P6KE43CA og FORCE-side surgebeskyttelse
+- Status:      GODKENDT (2026-12-17)
+- Sporbarhed:  HW-SAF-018, HW-SAF-020, HW-PER-021, HW-SAF-022, TST-HW-004
+- Kontekst:    Ved tilslutning til et opladet 36 V DC batteri udsættes
+               indgangen for en kraftig transient ladestrøm, og flydende
+               C1/C2-DUT-sider giver lækstrømsdrift.
+- Beslutning:  22 µF / 100 V MKP (C1/C2, FORCE) og 4,7 µF / 100 V MKP
+               (C3/C4, SENSE) + 1 MΩ DC-bias på C1.2/C2.2 + C2's instrument-
+               side til GND_SYS via R48 + R3/R4 (220 Ω, 0,5 W) + Schottky-
+               klemmedioder D1–D4 (1N5819) mod VCC_5V (beskyttet af TVS D6)
+               og GND_SYS + R47/R48 (4,7 Ω, 1 W puls) + 1N4007-klemmer
+               D11/D12 mod V_CLAMP (470 µF + P6KE6.8A) og GND_SYS +
+               P6KE43CA (bidirektionel) TVS på J1.
+- Alternativer:
+  1. P6KE6.8CA (forkastet: standoff 5,8 V leder kontinuerligt ved 36 V).
+  2. Unidirektionel P6KE43A (forkastet: leder i lederetning på den
+     negative linje, fordi DUT flyder omkring VREF).
+  3. Elektrolytkondensatorer (forkastet: for høj ESR og lækstrøm).
+  4. FORCE-klemning til VCC_5V (forkastet: 0,40 mC ville løfte VCC_5V
+     over ATmega328P's abs. maks. 6,0 V).
+- Konsekvenser:
+  (+) SENSE-ladestrøm ved 36 V begrænses til 140,9 mA (tau = 1,03 ms).
+  (+) FORCE-ladestrøm 3,2 A i 0,10 ms absorberes af C30 (+0,84 V).
+  (+) Signaltab ved 1 kHz på sense er under 0,03 % (X_c = 33,86 Ω mod
+      100 kΩ); Howland-compliance 1,56 Vp.
+  (-) Fysisk store kondensatorer på PCB (22 µF MKP 100 V, 37,5 mm raster).
+
+ADR-010: Open-lead eksitationsafbryder (LM393 + Q3 + 74HC4053N U9)
+- Status:      GODKENDT (2026-12-19)
+- Sporbarhed:  HW-SAF-018, HW-SAF-018B, HW-FUN-038, SW-SAF-027, TST-HW-003
+- Kontekst:    Rev. 2.4's klemkreds (Q3 fra FORCE_NODE til VREF) kunne ikke
+               virke: wired open-collector gav logisk AND, FORCE_NODE svinger
+               legitimt langt mere end ±70 mV, og en NPN klemmer kun i én
+               retning.
+- Beslutning:  U8 overvåger FORCE_NODE mod VREF ± 0,90 V og giver aktiv-lav
+               FAULT_N. FAULT_N slukker Q3, hvorved EXC_OFF går høj, og U9
+               skifter Howland-indgangen til VREF (I_out = 0). U9's Z-kanal
+               matcher Ron i R9-grenen. FAULT_N til MOD1 D2 (INT0) og
+               EXC_EN fra MOD1 D5 via D14 giver firmware-lås og -styring.
+- Alternativer:
+  1. Bruge U5's ledige kanaler (forkastet: krydstale mellem eksitation og
+     lock-in i samme IC giver kohærent offset).
+  2. Ren firmware-afbrydelse via PWM (forkastet: ingen hardware-sikring).
+- Konsekvenser:
+  (+) Ægte hardware-afbrydelse < 1 ms i begge polariteter.
+  (+) Ingen strøm trækkes ud af FORCE_NODE i normal drift.
+  (-) En ekstra DIP-16 og to MCU-ben (D2, D5).
+================================================================================
+================================================================================
+KOMPLET ELEKTRISK VERIFICERET NETLISTE (REV. 2.5 - KICAD 10 KLAR)
+PROJEKT: PRÆCISIONS AC MILLIOHMMETER / BATTERI-IMPEDANSTESTER (0,01 mΩ - 200 Ω)
+ARKITEKTUR: 5 V THT ANALOG LOCK-IN, GALVANISK ISOLERET SCPI, 36 V DC BESKYTTELSE
+STANDARD: IEC 61010-1, 4-LEDER KELVIN, MAKS. 0,100 Vp VED 976,56 Hz
+================================================================================
+Syntaks: NET_NAVN : Komponent.KiCad-ben(Funktion), ...
+         Komponentnavne følger specifikationen; nye komponenter fra rev. 2.5
+         har KiCad-RefDes (R43–R48, D11–D14, C28–C30, U9). Se afsnit H.
+         Netlisten er genereret fra og identisk med architecture_plan.json.
+BEMÆRK:  VCC_USB_PC og GND_USB_PC må ALDRIG forbindes til VCC_5V eller GND_SYS.
+         Der skal holdes >= 4,0 mm krybe-/luftafstand under U6 (ADuM1201ARZ).
+================================================================================
+
+--------------------------------------------------------------------------------
+A. STRØMFORSYNING, BATTERISTYRING, LC-FILTER, TVS OG VIRTUEL JORD (BLOK 1)
+--------------------------------------------------------------------------------
+BAT_POS        : BAT1.1(+), MOD4.1(B+)
+BAT_NEG        : BAT1.2(-), MOD4.2(B-)
+SW_IN          : MOD4.3(OUT+), SW1.1(COM)
+BOOST_IN       : SW1.2(NO), MOD5.1(VIN+)
+V_RAW_7V2      : MOD5.3(VOUT+), L1.1
+V_FILT_7V2     : L1.2, R_damp.1, C_LC_100nF.1, VR1.1(IN), C9.1(+)
+C_LC_DAMP      : R_damp.2, C_LC.1(+)
+VCC_5V         : VR1.3(OUT), C10.1(+), C5.1, C6.1, C7.1, C8.1, C9_U5.1,
+                 C10_U6.1, C28.1, MOD1.27(+5V), MOD2.1(VDD), MOD3.2(VCC),
+                 U9.16(VDD), C29.1, R43.1, R44.1, U1.8(VDD), U2.8(VDD),
+                 U3.8(VDD), U4.8(VDD), U5.16(VDD), U6.1(VDD1), U7.3(VDD),
+                 U8.8(VCC), R23.1, R_I2C_SDA.1, R_I2C_SCL.1, R_TEMP.1,
+                 R_cl_pu.1, R_cl1.2, D1.1(K), D3.1(K), D6.1(K)
+GND_SYS        : MOD4.4(OUT-), MOD5.2(VIN-), MOD5.4(VOUT-), VR1.2(GND),
+                 VR2.3(A), VR2.1(*), C_LC.2(-), C_LC_100nF.2, C9.2(-),
+                 C10.2(-), C_VR2_1.2, C_VR2_2.2(-), C_AIN1.2, C_snub.2, C15.2, C5.2,
+                 C6.2, C7.2, C8.2, C9_U5.2, C10_U6.2, C28.2, MOD1.4(GND),
+                 MOD1.29(GND), MOD2.2(GND), MOD2.5(ADDR), MOD3.1(GND),
+                 U1.4(VSS), U2.4(VSS), U3.4(VSS), U4.4(VSS), U5.6(INH),
+                 U5.7(VEE), U5.8(VSS), U5.9(C), U5.10(B), U6.4(GND1),
+                 U7.1(GND), U8.4(GND), D2.2(A), D4.2(A), D6.2(A), D_ESD1.2,
+                 D_ESD2.2, D_ESD3.2, D_ESD4.2, K1.3(COIL-), D5.2(A), R_cl4.2,
+                 U9.6(INH), U9.7(VEE), U9.8(VSS), U9.9(C), U9.11(A), C29.2,
+                 Q3.3(E), R46.2, R48.2, D12.2(A), C30.2(-), D13.2(A)
+VREF_RAW       : R23.2, VR2.2(K), C_VR2_1.1, C_VR2_2.1(+), U4.5(+IN_B)
+VREF_2V5       : U4.6(-IN_B), U4.7(OUT_B), U4.3(+IN_A), R5.2, R6.2, R16B.2,
+                 R18.1, R19B.2, R_bias_U3B.2, R_bias_F1.2, R_bias_F2.2, C12.2,
+                 MOD2.8(A1), C_AIN1.1, U5.1(Y1), U5.2(Y0), U5.3(Z1), U5.5(Z0),
+                 R_cl2.2, R_cl3.2, MOD1.19(A0), U9.1(Y1), U9.3(Z1), U9.5(Z0),
+                 U9.12(X0), U9.13(X1)
+
+--------------------------------------------------------------------------------
+B. GALVANISK ISOLERET SCPI-KOMMUNIKATION (BLOK 2 - ADuM1201ARZ)
+--------------------------------------------------------------------------------
+MCU_TX         : MOD1.1(D1/TX), U6.3(VIB)
+ISO_RX_PC      : U6.6(VOB), MOD6.4(RXD)
+ISO_TX_PC      : MOD6.3(TXD), U6.7(VIA)
+MCU_RX         : U6.2(VOA), MOD1.2(D0/RX)
+VCC_USB_PC     : MOD6.2(5V), U6.8(VDD2), C11_ISO.1
+GND_USB_PC     : MOD6.1(GND), U6.5(GND2), C11_ISO.2
+
+--------------------------------------------------------------------------------
+C. I2C-BUS (ADS1115 & OLED), TEMPERATUR (DS18B20) OG RELÆSTYRING
+--------------------------------------------------------------------------------
+I2C_SDA        : MOD1.23(A4/SDA), MOD2.4(SDA), MOD3.4(SDA), R_I2C_SDA.2
+I2C_SCL        : MOD1.24(A5/SCL), MOD2.3(SCL), MOD3.3(SCL), R_I2C_SCL.2
+TEMP_1W        : MOD1.6(D3), U7.2(DQ), R_TEMP.2
+RELAY_CTRL     : MOD1.7(D4), K1.5(COIL+), D5.1(K)
+
+--------------------------------------------------------------------------------
+D. 1 kHz SINUSGENERATOR, HOWLAND STRØMPUMPE OG OPEN-LEAD AFBRYDER (BLOK 3)
+--------------------------------------------------------------------------------
+PWM_1KHZ       : MOD1.12(D9/OC1A), R1.1
+LPF_MID        : R1.2, R2.1, C16.1
+LPF_IN         : R2.2, C12.1, U1.3(+IN_A)
+LPF_OUT        : U1.1(OUT_A), U1.2(-IN_A), C16.2, U9.2(Y0)
+HOW_IN         : U9.15(Y), R7.1
+HOW_REF        : U9.4(Z), R9.2
+HOW_POS        : R7.2, R8.1, U1.5(+IN_B)
+HOW_NEG        : R9.1, R10.1, U1.6(-IN_B), C_fb.1
+HOW_OUT        : U1.7(OUT_B), C_fb.2, R_comp.1, R_snub.1
+HOW_SNUB       : R_snub.2, C_snub.1
+SHUNT_COM      : R_comp.2, K1.7(COM), R10.2
+SHUNT_LOW      : K1.2(NC), R11.1
+SHUNT_HIGH     : K1.1(NO), R12.1
+FORCE_NODE     : R11.2, R12.2, R8.2, R47.2, D11.2(A), D12.1(K), R45.1
+FORCE_SENSE    : R45.2, U8.2(-IN_A), U8.5(+IN_B)
+CLAMP_TH_HI    : U8.3(+IN_A), R_cl1.1, R_cl2.1
+CLAMP_TH_LO    : U8.6(-IN_B), R_cl3.1, R_cl4.1
+FAULT_N        : U8.1(OUT_A), U8.7(OUT_B), R_cl_pu.2, R_cl_b.1, MOD1.5(D2/INT0)
+CLAMP_BASE     : R_cl_b.2, Q3.2(B), R46.1, D14.2(A)
+EXC_EN         : MOD1.8(D5), D14.1(K)
+EXC_OFF        : Q3.1(C), R44.2, U9.10(B)
+
+--------------------------------------------------------------------------------
+E. 4-LEDER KELVIN-INDGANG, DC-BIAS, ESD (P6KE43CA) OG 36 V BESKYTTELSE (BLOK 4)
+--------------------------------------------------------------------------------
+KELVIN_F_POS   : J1.1(FORCE+), C1.2, R_bias_F1.1, D_ESD1.1
+KELVIN_F_NEG   : J1.4(FORCE-), C2.2, R_bias_F2.1, D_ESD4.1
+KELVIN_S_POS   : J1.2(SENSE+), C3.1, D_ESD2.1
+KELVIN_S_NEG   : J1.3(SENSE-), C4.1, D_ESD3.1
+C1_INST        : C1.1, R47.1
+C2_INST        : C2.1, R48.1
+V_CLAMP        : R43.2, D11.1(K), C30.1(+), D13.1(K)
+PROT_S_POS     : C3.2, R3.1
+PROT_S_NEG     : C4.2, R4.1
+AMP_IN_POS     : R3.2, D1.2(A), D2.1(K), R5.1, U2.3(+IN_A), C_emi.1
+AMP_IN_NEG     : R4.2, D3.2(A), D4.1(K), R6.1, U3.3(+IN_A), C_emi.2
+
+--------------------------------------------------------------------------------
+F. INSTRUMENTATIONSFORSTÆRKER (TRIN 1 & 2) OG ANALOG LOCK-IN (BLOK 5)
+--------------------------------------------------------------------------------
+INA_RG_POS     : U2.2(-IN_A), R13.1, R17.1
+INA_RG_NEG     : U3.2(-IN_A), R14.1, R17.2
+INA_OUT1       : U2.1(OUT_A), R13.2, R15.1
+INA_OUT2       : U3.1(OUT_A), R14.2, R16.1
+INA_DIFF_NEG   : U2.6(-IN_B), R15.2, R15B.1
+INA_DIFF_POS   : U2.5(+IN_B), R16.2, R16B.1
+STAGE1_OUT     : U2.7(OUT_B), R15B.2, C13.1
+STAGE2_IN      : C13.2, R18.2, R_bias_U3B.1, U3.5(+IN_B)
+STAGE2_FB      : U3.6(-IN_B), R19.1, R19B.1, C14.1
+STAGE2_OUT     : U3.7(OUT_B), R19.2, C14.2, R20.1, U5.12(X0)
+INV_NODE       : R20.2, R21.1, U4.2(-IN_A)
+LOCKIN_INV     : U4.1(OUT_A), R21.2, U5.13(X1)
+LOCKIN_SYNC    : MOD1.13(D10/OC1B), R24.1
+MUX_CTRL       : R24.2, U5.11(A)
+LOCKIN_RAW     : U5.14(X), R22.1
+ADC_SIG_IN     : R22.2, C15.1, MOD2.7(A0)
+
+NO_CONNECT     : U5.4(Z), U5.15(Y), U9.14(X), MOD2.6(ALRT), MOD2.9(A2),
+                 MOD2.10(A3), MOD1.3, MOD1.9, MOD1.10, MOD1.11, MOD1.14,
+                 MOD1.15, MOD1.16, MOD1.17, MOD1.18, MOD1.20, MOD1.21, MOD1.22,
+                 MOD1.25, MOD1.26, MOD1.28, MOD1.30
+
+--------------------------------------------------------------------------------
+G. KICAD 10 ERC/DRC KONTROLPUNKTER (0 FEJL)
+--------------------------------------------------------------------------------
+- U6 isolation:       Ingen net deles mellem Side 1 (ben 1-4) og Side 2 (ben 5-8).
+- Afkobling:          C5–C8, C9_U5, C10_U6, C28, C29 <= 5 mm fra forsyningsben
+                      på U1–U5, U6 (side 1), U8 og U9.
+- C11_ISO:            Placeres <= 5 mm fra U6.8(VDD2) og U6.5(GND2).
+- Kelvin-stjernepunkt: FORCE+/SENSE+ og FORCE-/SENSE- mødes FØRST ved J1.
+- C15.2 & C_AIN1.2:   Begge til GND_SYS (IKKE VREF_2V5).
+- U5.9(C) & U5.10(B): Begge til GND_SYS (IKKE VREF_2V5).
+- U4.3 (+IN_A):       Til VREF_2V5 (inverter omkring VREF).
+- U2.5 (+IN_B):       KUN i INA_DIFF_POS (aldrig direkte på VREF_2V5).
+- R10.2:              På SHUNT_COM (efter R_comp), C_fb.2 på HOW_OUT.
+- C2.1:               Via R48 til GND_SYS (ikke VREF_2V5).
+- U8:                 +IN_A = TH_HI, -IN_B = TH_LO, FORCE via R45 på U8.2/U8.5.
+- D_ESD1–D_ESD4:      P6KE43CA bidirektionel (standoff 36,8 V > 36 V DC).
+
+--------------------------------------------------------------------------------
+H. REFDES-MAPPING: SPECIFIKATIONSNAVN -> KICAD-REFDES (architecture_plan.json)
+--------------------------------------------------------------------------------
+C16 (tidl. C11_F)        -> C16   Sallen-Key feedback-C
+C_LC                     -> C17   LC-filter kondensator
+C_LC_100nF               -> C18   LC-filter HF-kondensator
+C_VR2_1                  -> C19   Afkobling over VR2
+C_VR2_2                  -> C20   Afkobling over VR2
+C_AIN1                   -> C21   Afkobling ADS1115 AIN1
+C_snub                   -> C22   RC-snubber
+C_fb                     -> C23   Fasekompensering over R10
+C_emi                    -> C24   RF-filter mellem AMP_IN_POS/NEG
+C9_U5                    -> C25   Afkobling U5
+C10_U6                   -> C26   Afkobling U6 side 1 (VDD1)
+C11_ISO                  -> C27   Afkobling U6 side 2 (VDD2)
+(ny i rev. 2.5)          -> C28   Afkobling U8 (manglede i spec)
+(ny i rev. 2.5)          -> C29   Afkobling U9
+(ny i rev. 2.5)          -> C30   Ladningsreservoir V_CLAMP (absorberer 0,40 m
+D_ESD1                   -> D7    ESD/TVS på J1
+D_ESD2                   -> D8    ESD/TVS på J1
+D_ESD3                   -> D9    ESD/TVS på J1
+D_ESD4                   -> D10   ESD/TVS på J1
+(ny i rev. 2.5)          -> D11   Positiv klemme FORCE_NODE → V_CLAMP (lav læk
+(ny i rev. 2.5)          -> D12   Negativ klemme GND_SYS → FORCE_NODE
+(ny i rev. 2.5)          -> D13   Sikkerheds-TVS på V_CLAMP
+(ny i rev. 2.5)          -> D14   Firmware-afbrydelse: MOD1 D5 LOW trækker Q3-
+R_damp                   -> R25   Dæmpningsmodstand i LC-filter
+R_comp                   -> R26   Isolations-R i Howland-udgang (inde i sløjfe
+R_snub                   -> R27   RC-snubber
+R_bias_F1                -> R28   DC-bias C1.2→VREF
+R_bias_F2                -> R29   DC-bias C2.2→VREF
+R_bias_U3B               -> R30   DC-bias U3.5
+R_I2C_SDA                -> R31   I2C pull-up SDA
+R_I2C_SCL                -> R32   I2C pull-up SCL
+R_TEMP                   -> R33   1-Wire pull-up
+R_cl1                    -> R34   Tærskeldeler HI (VCC→TH_HI = 3,399 V)
+R_cl2                    -> R35   Tærskeldeler HI (TH_HI→VREF) → +0,899 V
+R_cl3                    -> R36   Tærskeldeler LO (VREF→TH_LO = 1,601 V) → −0,
+R_cl4 / R_cl_div_lo      -> R37   Tærskeldeler LO (TH_LO→GND)
+R_cl_pu                  -> R38   Pull-up på FAULT_N (LM393-udgange)
+R_cl_b                   -> R39   Basemodstand Q3
+R15B                     -> R40   INA differensforstærker
+R16B                     -> R41   INA differensforstærker (til VREF)
+R19B                     -> R42   Trin 2 til VREF
+(ny i rev. 2.5)          -> R43   Forspænding af V_CLAMP fra VCC_5V
+(ny i rev. 2.5)          -> R44   Pull-up EXC_OFF
+(ny i rev. 2.5)          -> R45   Strømbegrænsning FORCE_NODE → LM393-indgange
+(ny i rev. 2.5)          -> R46   Base-pull-down Q3
+(ny i rev. 2.5)          -> R47   Surge-begrænsning FORCE+ (C1 → FORCE_NODE)
+(ny i rev. 2.5)          -> R48   Surge-begrænsning FORCE− (C2 → GND_SYS)
+(ny i rev. 2.5)          -> U9    Eksitationsafbryder: Y-kanal i R7-gren, Z-ka
+================================================================================

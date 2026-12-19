@@ -1,0 +1,29 @@
+Dette projekt bruger to licenser (dual licensing efter indhold):
+
+1. HARDWARE – CERN-OHL-S-2.0 (CERN Open Hardware Licence Version 2 – Strongly Reciprocal)
+   Fuld tekst: LICENSES/CERN-OHL-S-2.0.txt
+   Gælder for:
+     - KiCad-projektet: AC_Milliohmmeter.kicad_pro, .kicad_sch, .kicad_pcb
+     - Produktionsfiler: produktion/ (Gerber, bor, PDF'er, BOM)
+     - Designdata og -dokumentation: architecture_plan.json, component_geometry.json,
+       project_netlist.json, hjaelpefiler/plan_base.json,
+       hjaelpefiler/AC_Milliohmmeter_fase5_placering.kicad_pcb,
+       hardwarebeskrivelse.txt, systembeskrivelse.txt, kravspecifikation.md,
+       BOM_FASE1.md og rapporterne (*_RAPPORT.md, *_REPORT.md)
+
+   Source Location (CERN-OHL-S afsnit 4.1): det offentlige repository, som
+   denne fil ligger i.
+
+2. SOFTWARE – MIT
+   Fuld tekst: LICENSES/MIT.txt
+   Gælder for:
+     - Python-pipelinen: *.py og hjaelpefiler/*.py
+     - Firmware: AC_Milliohmmeter_SCPI/
+     - softwarebeskrivelse.txt
+
+KiCad-standardbibliotekernes symboler og footprints, som er indlejret i
+.kicad_sch/.kicad_pcb, er omfattet af KiCad-bibliotekernes egen licens
+(CC-BY-SA 4.0 med undtagelse for designs, der bruger dem):
+https://www.kicad.org/libraries/license/
+
+SPDX-License-Identifier: CERN-OHL-S-2.0 AND MIT

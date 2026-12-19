@@ -1,0 +1,25 @@
+# Tekstfiler normaliseres til LF i repository'et.
+* text=auto eol=lf
+
+# KiCad-filer er tekst (S-expressions/JSON); vis dem som tekst i diffs.
+*.kicad_pcb  text eol=lf
+*.kicad_sch  text eol=lf
+*.kicad_pro  text eol=lf
+*.kicad_mod  text eol=lf
+*.kicad_sym  text eol=lf
+
+# Gerber/Excellon er tekst, men genereres – undgå støjende diffs.
+*.gtl  text eol=lf linguist-generated
+*.gbl  text eol=lf linguist-generated
+*.gts  text eol=lf linguist-generated
+*.gbs  text eol=lf linguist-generated
+*.gto  text eol=lf linguist-generated
+*.gbo  text eol=lf linguist-generated
+*.gm1  text eol=lf linguist-generated
+*.drl  text eol=lf linguist-generated
+*.gbrjob text eol=lf linguist-generated
+
+# Binære filer.
+*.pdf  binary
+*.zip  binary
+*.png  binary

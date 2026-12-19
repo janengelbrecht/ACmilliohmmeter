@@ -1,0 +1,337 @@
+Her er de vigtigste tekniske detaljer, der binder dine valgte komponenter sammen (REV. 2.4 - BENCHMARK + FULD ADR):
+
+1. Eksitationskilden (1 kHz konstantstrøm, maks. 0,100 Vp)
+
+• Frekvensvalg: Brug 1 kHz (976,56 Hz fra 32-punkts Timer1 LUT). Det er branchestandarden for batterier (IR-måling), fordi det er hurtigt nok til at undgå langsomme elektrokemiske diffusionsprocesser, men lavt nok til at minimere induktiv reaktans fra ledninger.
+• Strømstyrke og spændingsgrænse: Lavt område bruger 25 mA RMS (0,01 mΩ – 2,0 Ω, I_peak = 35,36 mA), højt område bruger 0,25 mA RMS (2,0 Ω – 200 Ω). Beregnet fuldskala-værdi er 50,0 mV RMS (= 0,0707 Vp), og absolut grænse er maks. 0,100 Vp (også ved open-lead via aktiv U8/LM393 + Q3/BC337 klemkreds med responstid < 1 ms).
+• Generering og stabilitet: Arduino Nano har ingen ægte DAC. Brug Timer1 PWM (31,25 kHz) gennem 2.-ordens aktivt lavpasfilter til en ren 1 kHz sinus (THD < 1 %) efterfulgt af Howland strømpumpe (0,1 %, <= 15 ppm/°C) med højstrøms THT op-amp (NJM4556AD / TS922IN, > 70–80 mA; undgår V_BE-offset fra diskret Q1/Q2). Da C1/C2 er en kapacitiv last (4,7 µF), tilføjes en 22 Ω serie-modstand (R_comp) i udgangsstien mellem op-amp og K1.COM, en 15 pF kondensator (C_fb) parallelt med R10 samt en RC-snubber (100 Ω + 100 nF) fra udgang til GND_SYS.
+
+2. Lock-in forstærkeren (Analog vs. Digital)
+
+Da ADS1115 maksimalt kan sample med 860 SPS, kan man ikke lave digital lock-in direkte på 1 kHz uden undersampling.
+• Løsningen (Analog Lock-in): Brug THT analog switch 74HC4053N (ADG719 er udgået som alternativ, da den kun fås i SMD og strider mod THT-kravet) styret af 1 kHz firkantsignal fra D10 (hardware OC1B).
+• U5.9(C) og U5.10(B) skal forbindes til GND_SYS (ikke VREF_2V5, da CMOS-kontrolindgange ikke må ligge midt i forsyningsspændingen). Kun ubrugte signalben (Y0, Y1, Z0, Z1) forbindes til VREF_2V5.
+• Fordelen: DC-signalet proportionalt med ESR (R) lavpasfiltreres ved 4,82 Hz (R22, C15 til GND_SYS) og læses af ADS1115 ved 16 SPS (evt. 8 SPS for højere 50 Hz dæmpning). Netstøj undertrykkes via Lock-In sidebåndsforskydning til 950/1050 Hz (~46 dB dæmpning i det analoge filter).
+• Fasedrejning: Finjuster fasen i 0..16383 timer-ticks (0,022° opløsning over 0–360°) via CAL:PHAS.
+
+3. Op-amps, Gain-Bandwidth (GBW) og støj
+
+• GBW-krav: Forstærkningen deles op i to trin (21x i første trin, 1,5x i andet trin, samlet 31,5x).
+• Valg af MCP6022-I/P: Valgt frem for INA128P/AD620AN pga. lavere strømforbrug og bedre rail-to-rail headroom ved 5 V single-supply. En 100 pF C0G kondensator (C_emi) mellem AMP_IN_POS og AMP_IN_NEG dæmper RF-interferens (reaktans ~1,6 MΩ ved 1 kHz, < 0,1 % CMRR-påvirkning).
+• Virtuel jord (2,500 V): Præcisionsshuntreference LM4040AIZ-2.5 (±0,1 %, afkoblet med 100 nF + 10 µF) bufret af U4B; bruges også til ekstern VCC_5V-kompensation (da intern 1,1 V bandgap har ±10 % tolerance).
+
+4. Indgangsbeskyttelse (Kritisk ved batterimåling)
+
+• AC-kobling og DC-bias: Brug 4,7 µF / 100 V upolære MKP-kondensatorer (C1–C4) på alle fire Kelvin-linjer. C1.2 og C2.2 forsynes med 1 MΩ DC-bias til VREF_2V5 (maks. ~35 µA belastning ved 36 V), så DUT-siden ikke flyder DC-mæssigt.
+• Klemmedioder, seriemodstande & TVS: Sæt 220 Ω / 0,5 W (R3, R4) efter C3/C4 efterfulgt af 1N5819 Schottky-dioder (D1–D4) til VCC_5V og GND_SYS. En TVS-diode D6 (SMBJ5.0A) fra VCC_5V til GND_SYS absorberer positive transienter, så L7805CV ikke beskadiges. THT TVS-dioder P6KE43A (standoff 36,8 V, rettet fra P6KE6.8CA) beskytter J1 mod ESD.
+
+5. ADS1115 og SCPI-kommunikation
+
+• ADS1115: Differentiel mode (AIN0 mod AIN1 = VREF_2V5 med separat 100 nF til GND_SYS). C15.2 går til GND_SYS (ikke VREF_2V5).
+• SCPI på Arduino Nano: Fast statisk char-buffer på 64 bytes (ingen String), svar afsluttes med <LF>.
+
+Afgørende designvalg før netlisten laves
+1. Galvanisk adskilt USB (Løsning A - VALGT): ADuM1201ARZ på UART TX/RX (pin 2=VOA, 3=VIB, 6=VOB, 7=VIA).
+2. Strømforsyning: TP4056 -> SW1 -> MT3608 justeret til 7,2 V -> LC-støjfilter (L1=47 µH, R_damp=1,5 Ω, C_LC=10 µF + C_LC_100nF) -> L7805CV (+5,00 V, P_loss = 0,187 W) + TVS SMBJ5.0A -> LM4040AIZ-2.5. (Bemærk: ved åbning af SW1 aflades MOD5's inputkondensator; blød-start kan overvejes).
+3. THT-komponenter: MCP6022-I/P (DIP-8), NJM4556AD / TS922IN (DIP-8 højstrøm), LM393 (DIP-8), BC337 (TO-92), 74HC4053N (DIP-16), LM4040AIZ-2.5 (TO-92), K1 reed-relæ (HE3621A0510, SIL-4, pin 1=COIL+, 2=COIL-, 3=COM, 4=NO, 5=NC, <= 50 mΩ).
+4. OLED & I2C: SSD1306 (0x3C) og ADS1115 (0x48) deler A4/A5 ved 400 kHz med R_I2C_SDA/SCL = 2,2 kΩ pull-ups.
+
+2. Komplet Stykliste (BOM – THT & Moduler)
+
+Ref          Komponent / Modul     Værdi / Type                  Pakke / Bemærkning
+MOD1         Arduino Nano V3       ATmega328P (5 V)              Modul (30-pin DIP footprint)
+MOD2         ADS1115 ADC Modul     16-bit I2C ADC                Modul (ADDR til GND -> 0x48)
+MOD3         OLED Display Modul    0,96" 128x64 I2C (SSD1306)    Modul (Adresse 0x3C)
+MOD4         TP4056 USB-C Modul    Med DW01A BMS beskyttelse     Modul (Inkl. CHRG/STDBY LED)
+MOD5         MT3608 Boost Modul    Step-Up DC-DC                 Justeres til 7,2 V før montering
+MOD6         USB-TTL Adapter       FT232RL eller CP2102 (5 V)    Modul til isoleret SCPI PC-port
+BAT1         1S Li-ion Celle       3,7 V (f.eks. 18650 m/holder) Tilsluttes MOD4 B+ og B-
+SW1          Afbryder (Power)      SPST vippekontakt             Mellem MOD4 OUT+ og MOD5 VIN+
+U1A, U2–U4   MCP6022-I/P           Dual Rail-to-Rail Op-Amp      DIP-8 (10 MHz GBW, lav støj)
+U1B          NJM4556AD / TS922IN   Højstrøms Op-Amp (> 70 mA)    DIP-8 (Howland strømpumpe)
+U5           74HC4053N             Triple 2-kanals Analog Mux    DIP-16 (Lock-in demodulator)
+U6           ADuM1201ARZ           Dual-Channel Digital Isolator SOP-8 på DIP-8 adapterkort
+U7           DS18B20               Digital temperatursensor      TO-92 (på D3 m/4,7 kΩ pull-up)
+U8           LM393                 Dual Komparator               DIP-8 (Open-lead vinduesklemme)
+Q3           BC337                 NPN Klemtransistor            TO-92 (Klemmer FORCE_NODE < 1 ms)
+VR1          L7805CV               +5,0 V Lineær Regulator       TO-220 (efter LC-støjfilter)
+VR2          LM4040AIZ-2.5         2,500 V Præcisionsreference   TO-92 (±0,1 %)
+K1           5 V Reed-relæ         SPDT (HE3621A0510)            SIL-4 (1=C+,2=C-,3=COM,4=NO,5=NC)
+L1           47 µH spole           Radial, DCR < 0,5 Ω, >300 mA  THT (LC-støjfilter)
+R_damp       1,5 Ω (1 %)           Metalfilm 0,25 W              THT (LC-filter dæmpning)
+C_LC         10 µF / 25 V          Lav-ESR elektrolyt            THT (LC-støjfilter)
+C_LC_100nF   100 nF / 50 V         Keramisk (X7R)                THT (LC-støjfilter)
+D1–D4        1N5819                Schottky Beskyttelsesdioder   DO-41 (THT)
+D5           1N4148                Friløbsdiode over relæ K1     DO-35 (THT)
+D6           SMBJ5.0A              TVS-diode på VCC_5V           Beskytter L7805CV mod back-feed
+D_ESD1–4     P6KE43A               THT TVS (standoff 36,8 V)     DO-15 (på J1 Kelvin-linjer)
+C1–C4        4,7 µF / 100 V        Polypropylen Film (MKP)       THT (AC-kobling / 36 V blokering)
+C5–C10       6x 100 nF / 50 V      Keramisk (X7R)                THT (U1-U4, U5, U6 VDD1)
+C11_ISO      100 nF / 50 V         Keramisk (X7R)                THT (U6 VDD2, PC-side)
+C9, C10      10 µF / 25 V          Elektrolyt                    THT (Ind/udgang på L7805)
+C16, C12     10 nF / 50 V          Film / C0G                    THT (1 kHz lavpasfilter i generator)
+C13          100 nF / 50 V         Film / C0G                    THT (AC-kobling mellem trin 1 og 2)
+C14          10 nF / 50 V          Film / C0G                    THT (Båndpas-dæmpning i trin 2)
+C15          3,3 µF / 50 V         Film (MKT/MKP)                THT (4,82 Hz LPF til GND_SYS)
+C_fb         15 pF / 50 V          Keramisk (C0G)                THT (Parallelt m/R10, fasemargin)
+C_emi        100 pF / 50 V         Keramisk (C0G)                THT (RF-filter ml. AMP_IN+ og -)
+R1, R2       10 kΩ (1 %)           Metalfilm 0,25 W              THT (PWM lavpasfilter)
+R3, R4       220 Ω (1 %)           Metalfilm 0,5 W               THT (Indgangsbeskyttelse)
+R5, R6       100 kΩ (1 %)          Metalfilm 0,25 W              THT (DC-bias til VREF på Sense)
+R7–R10       10 kΩ (0,1 %)         Præcisions-metalfilm <=15ppm  THT (Howland strømpumpe)
+R11          20 Ω (0,1 %)          Præcisions-metalfilm (0,5 W)  THT (Shunt: 25 mA område)
+R12          2,0 kΩ (0,1 %)        Præcisions-metalfilm          THT (Shunt: 0,25 mA område)
+R13–R16      10 kΩ (0,1 %)         Præcisions-metalfilm          THT (INA Trin 1 feedback/diff)
+R15B,16B     10 kΩ (0,1 %)         Præcisions-metalfilm          THT (INA Trin 1 symmetri)
+R17          1,0 kΩ (0,1 %)        Præcisions-metalfilm          THT (INA Trin 1 Gain = 21x)
+R18          10 kΩ (0,1 %)         Præcisions-metalfilm          THT (Trin 2 indgang)
+R19          15 kΩ (0,1 %)         Præcisions-metalfilm          THT (Trin 2 feedback)
+R19B         30 kΩ (0,1 %)         Præcisions-metalfilm          THT (Trin 2 Gain = 1,5x)
+R20, R21     10 kΩ (0,1 %)         Præcisions-metalfilm          THT (Inverter til Lock-in)
+R22          10 kΩ (1 %)           Metalfilm 0,25 W              THT (Lock-in 4,82 Hz lavpasfilter)
+R23          2,2 kΩ (1 %)          Metalfilm 0,25 W              THT (Bias til LM4040AIZ-2.5)
+R24          1,0 kΩ (1 %)          Metalfilm 0,25 W              THT (Strømbegrænser til D10 sync)
+R_bias_U3B   100 kΩ (1 %)          Metalfilm 0,25 W              THT (DC-bias U3.5 til VREF_2V5)
+R_bias_F1/2  1 MΩ (1 %)            Metalfilm 0,25 W              THT (DC-bias C1.2/C2.2 til VREF)
+R_comp       22 Ω (1 %)            Metalfilm 0,25 W              THT (Udgangssti mellem U1B og K1)
+R_I2C_SDA/L  2,2 kΩ (1 %)          Metalfilm 0,25 W              THT (I2C 400 kHz pull-up)
+R_TEMP       4,7 kΩ (1 %)          Metalfilm 0,25 W              THT (1-Wire pull-up til U7)
+J1           4-polet Kelvin stik   Bananbøsninger eller GX16-4   FORCE+, SENSE+, SENSE-, FORCE-
+
+3. Komplet Netliste (Forbindelsesliste)
+
+A. Strømforsyning, Batteri & Virtuel Jord
+BAT_POS      : BAT1.+, MOD4.B+
+BAT_NEG      : BAT1.-, MOD4.B-
+SW_IN        : MOD4.OUT+, SW1.1
+BOOST_IN     : SW1.2, MOD5.VIN+
+GND_SYS      : MOD4.OUT-, MOD5.VIN-, MOD5.VOUT-, VR1.2(GND), VR2.Anode, C_LC.-, C_LC_100nF.2, C9.-, C10.-, C5.2..C10.2, MOD1.GND, MOD2.GND, MOD2.ADDR, MOD3.GND, U1.4, U2.4, U3.4, U4.4, U5.6(INH), U5.7(VEE), U5.8(VSS), U5.9(C), U5.10(B), U6.4(GND1), U7.1(GND), U8.4(GND), D2.Anode, D4.Anode, D6.Anode, K1.Coil2, D5.Anode, C15.2
+V_RAW_7V2    : MOD5.VOUT+, L1.1
+V_FILT_7V2   : L1.2, R_damp.1, C_LC_100nF.1, VR1.1(IN), C9.+
+C_LC_DAMP    : R_damp.2, C_LC.+
+VCC_5V       : VR1.3(OUT), C10.+, C5.1..C10.1, MOD1.5V, MOD2.VDD, MOD3.VCC, U1.8, U2.8, U3.8, U4.8, U5.16(VDD), U6.1(VDD1), U7.3(VDD), U8.8(VCC), R23.1, R_I2C_SDA.1, R_I2C_SCL.1, R_TEMP.1, D1.Kathode, D3.Kathode, D6.Kathode
+VREF_RAW     : R23.2, VR2.Kathode, U4.5(+IN_B)
+VREF_2V5     : U4.6(-IN_B), U4.7(OUT_B), R5.2, R6.2, R16B.2, R18.1, R19B.2, R20.2, R_bias_U3B.2, R_bias_F1.2, R_bias_F2.2, U2.5(+IN_B), MOD2.AIN1, Q3.E
+
+B. Galvanisk Isoleret SCPI (UART) - KORRIGERET ADuM1201ARZ PINOUT
+MCU_TX       : MOD1.D1(TX), U6.3(VIB)      (Input B på Side 1)
+ISO_RX_PC    : U6.6(VOB), MOD6.RXD         (Output B på Side 2 -> til PC RX)
+ISO_TX_PC    : MOD6.TXD, U6.7(VIA)         (Input A på Side 2 <- fra PC TX)
+MCU_RX       : U6.2(VOA), MOD1.D0(RX)      (Output A på Side 1)
+VCC_USB_PC   : MOD6.5V, U6.8(VDD2), C11_ISO.1
+GND_USB_PC   : MOD6.GND, U6.5(GND2), C11_ISO.2
+
+C. I2C Bus (ADS1115 & OLED), Temperatur & Relæstyring
+I2C_SDA      : MOD1.A4, MOD2.SDA, MOD3.SDA, R_I2C_SDA.2
+I2C_SCL      : MOD1.A5, MOD2.SCL, MOD3.SCL, R_I2C_SCL.2
+TEMP_1W      : MOD1.D3, U7.2(DQ), R_TEMP.2
+RELAY_CTRL   : MOD1.D4, K1.Coil1, D5.Kathode
+
+D. 1 kHz Sinusgenerator & Howland Strømpumpe
+PWM_1KHZ     : MOD1.D9, R1.1
+LPF_MID      : R1.2, R2.1, C16.1
+LPF_IN       : R2.2, C12.1, U1.3(+IN_A)
+LPF_OUT      : U1.1(OUT_A), U1.2(-IN_A), C16.2, R7.1
+GND_REF_AC   : C12.2, VREF_2V5
+HOW_POS      : R7.2, R8.1, U1B.5(+IN_B)
+HOW_NEG      : R9.1, R10.1, U1B.6(-IN_B), C_fb.1
+HOW_OUT      : U1B.7(OUT_B), R10.2, C_fb.2, R_comp.1
+SHUNT_COM    : R_comp.2, K1.COM
+SHUNT_LOW    : K1.NC, R11.1
+SHUNT_HIGH   : K1.NO, R12.1
+FORCE_NODE   : R11.2, R12.2, R8.2, C1.1, Q3.C
+FORCE_RET    : R9.2, VREF_2V5, C2.1
+
+E. 4-leder Kelvin Indgang & 36 V DC Beskyttelse
+KELVIN_F_POS : J1.1(FORCE+), C1.2, R_bias_F1.1, D_ESD1.1
+KELVIN_F_NEG : J1.4(FORCE-), C2.2, R_bias_F2.1, D_ESD4.1
+KELVIN_S_POS : J1.2(SENSE+), C3.1, D_ESD2.1
+KELVIN_S_NEG : J1.3(SENSE-), C4.1, D_ESD3.1
+PROT_S_POS   : C3.2, R3.1
+PROT_S_NEG   : C4.2, R4.1
+AMP_IN_POS   : R3.2, D1.Anode, D2.Kathode, R5.1, U2.3(+IN_A), C_emi.1
+AMP_IN_NEG   : R4.2, D3.Anode, D4.Kathode, R6.1, U3.3(+IN_A), C_emi.2
+
+F. Instrumentationsforstærker (Trin 1 & 2) & Lock-in Demodulator
+STAGE1_OUT   : U2.7(OUT_B), R15B.2, C13.1
+STAGE2_IN    : C13.2, R18.2, R_bias_U3B.1, U3.5(+IN_B)
+STAGE2_FB    : U3.6(-IN_B), R19.1, R19B.1, C14.1
+STAGE2_OUT   : U3.7(OUT_B), R19.2, C14.2, R20.1, U5.12(X0)
+INV_NODE     : R20.2, R21.1, U4.2(-IN_A)
+LOCKIN_INV   : U4.1(OUT_A), R21.2, U5.13(X1)
+LOCKIN_SYNC  : MOD1.D10, R24.1
+MUX_CTRL     : R24.2, U5.11(A)
+MUX_UNUSED   : U5.1(Y1), U5.2(Y0), U5.3(Z1), U5.5(Z0), VREF_2V5
+LOCKIN_RAW   : U5.14(X_COM), R22.1
+ADC_SIG_IN   : R22.2, C15.1, MOD2.AIN0
+ADC_REF_IN   : VREF_2V5, MOD2.AIN1
+
+4. Vigtige Praktiske Tips ved Opbygning på Hulprint / PCB
+1. Stjernejord for VREF_2V5: Træk VREF_2V5 som separat, tyk bane fra U4.7.
+2. Kelvin-klemmerne (J1): FORCE+ og SENSE+ samles først helt ude i klemmen.
+3. Kalibrering i firmware: Brug 0,01 % referencemodstande (f.eks. 100 mΩ og
+   100 Ω) og gem målt strøm med CAL:CURR samt skala/fase i EEPROM.
+
+5. Architecture Decision Record (ADR) - Samlet Oversigt
+• ADR-001 [GODKENDT]: Galvanisk isoleret SCPI (ADuM1201ARZ, korrigeret pinout).
+• ADR-002 [GODKENDT]: Hybrid forsyning (MT3608 7,2V -> LC 47µH/1,5Ω/10µF -> L7805 -> TVS D6 -> LM4040AIZ-2.5).
+• ADR-003 [GODKENDT]: Analog lock-in (74HC4053N, C15->GND_SYS, U5.9/10->GND_SYS).
+• ADR-004 [GODKENDT]: MCP6022-I/P THT 2-trins INA + NJM4556AD/TS922IN højstrøms op-amp.
+• ADR-005 [GODKENDT]: 100 V MKP + 1MΩ bias + P6KE43A + LM393/Q3 klemme + Howland-kompensation.
+• ADR-006 [GODKENDT]: Monolitisk .ino uden heap-allokering (MISRA-C++ praksis).
+• ADR-007 [GODKENDT]: Side-baseret OLED-driver (< 60 bytes SRAM, 1 linje pr. loop).
+• ADR-008 [GODKENDT]: Timer1 Fast PWM + OC1B hardware fase (0..16383, 0,022°).
+• ADR-009 [GODKENDT]: WDT (2,0 s), BOD 4,3 V, POST, 10 ms I2C-timeout og 9-puls recovery.
+
+================================================================================
+KOMPLET ELEKTRISK VERIFICERET NETLISTE (REV. 2.4 - KICAD 10 KLAR)
+PROJEKT: PRÆCISIONS AC MILLIOHMMETER / BATTERI-IMPEDANSTESTER (0,01 mΩ - 200 Ω)
+ARKITEKTUR: 5 V THT ANALOG LOCK-IN, GALVANISK ISOLERET SCPI, 36 V DC BESKYTTELSE
+STANDARD: IEC 61010-1, 4-LEDER KELVIN, MAKS. 0,100 Vp VED 976,56 Hz
+================================================================================
+Syntaks: NET_NAVN : Komponent.Ben(Funktion), Komponent.Ben(Funktion), ...
+BEMÆRK:  VCC_USB_PC og GND_USB_PC må ALDRIG forbindes til VCC_5V eller GND_SYS.
+         Der skal holdes >= 4,0 mm krybe-/luftafstand under U6 (ADuM1201ARZ).
+================================================================================
+
+--------------------------------------------------------------------------------
+A. STRØMFORSYNING, BATTERISTYRING, LC-FILTER, TVS OG VIRTUEL JORD (BLOK 1)
+--------------------------------------------------------------------------------
+BAT_POS        : BAT1.+(Anode), MOD4.B+(Bat_Pos)
+BAT_NEG        : BAT1.-(Katode), MOD4.B-(Bat_Neg)
+SW_IN          : MOD4.OUT+(Out_Pos), SW1.1(COM)
+BOOST_IN       : SW1.2(NO), MOD5.VIN+(In_Pos)
+V_RAW_7V2      : MOD5.VOUT+(Out_Pos), L1.1
+V_FILT_7V2     : L1.2, R_damp.1, C_LC_100nF.1, VR1.1(IN), C9.+(Anode)
+C_LC_DAMP      : R_damp.2, C_LC.+(Anode)
+
+VCC_5V         : VR1.3(OUT), C10.+(Anode),
+                 C5.1, C6.1, C7.1, C8.1, C9_U5.1, C10_U6.1,
+                 MOD1.5V, MOD2.VDD, MOD3.VCC,
+                 U1A.8(VDD), U1B.8(VDD), U2.8(VDD), U3.8(VDD), U4.8(VDD),
+                 U5.16(VDD), U6.1(VDD1), U7.3(VDD), U8.8(VCC),
+                 R23.1, R_I2C_SDA.1, R_I2C_SCL.1, R_TEMP.1, R_cl_pu.1,
+                 D1.K(Katode), D3.K(Katode), D6.K(Katode)
+
+GND_SYS        : MOD4.OUT-(Out_Neg), MOD5.VIN-(In_Neg), MOD5.VOUT-(Out_Neg),
+                 VR1.2(GND), VR2.A(Anode),
+                 C_LC.-(Katode), C_LC_100nF.2, C9.-(Katode), C10.-(Katode),
+                 C_VR2_1.2, C_VR2_2.-(Katode), C_AIN1.2, C_snub.2, C15.2,
+                 C5.2, C6.2, C7.2, C8.2, C9_U5.2, C10_U6.2,
+                 MOD1.GND, MOD2.GND, MOD2.ADDR(0x48), MOD3.GND,
+                 U1A.4(VSS), U1B.4(VSS), U2.4(VSS), U3.4(VSS), U4.4(VSS),
+                 U5.6(INH), U5.7(VEE), U5.8(VSS), U5.9(C), U5.10(B),
+                 U6.4(GND1), U7.1(GND), U8.4(GND),
+                 D2.A(Anode), D4.A(Anode), D6.A(Anode),
+                 D_ESD1.2, D_ESD2.2, D_ESD3.2, D_ESD4.2,
+                 K1.2(COIL-), D5.A(Anode), R_cl_div_lo.2
+
+VREF_RAW       : R23.2, VR2.K(Katode), C_VR2_1.1, C_VR2_2.+(Anode), U4.5(+IN_B)
+
+VREF_2V5       : U4.6(-IN_B), U4.7(OUT_B),
+                 R5.2, R6.2, R16B.2, R18.1, R19B.2, R20.2,
+                 R_bias_U3B.2, R_bias_F1.2, R_bias_F2.2,
+                 C12.2, R9.2, C2.1,
+                 U2.5(+IN_B), MOD2.AIN1, C_AIN1.1,
+                 U5.1(Y1), U5.2(Y0), U5.3(Z1), U5.5(Z0),
+                 Q3.E(Emitter)
+
+--------------------------------------------------------------------------------
+B. GALVANISK ISOLERET SCPI-KOMMUNIKATION (BLOK 2 - ADuM1201ARZ)
+--------------------------------------------------------------------------------
+MCU_TX         : MOD1.D1(TX), U6.3(VIB)          (Input B, Side 1 -> PC RX)
+ISO_RX_PC      : U6.6(VOB), MOD6.RXD             (Output B, Side 2)
+ISO_TX_PC      : MOD6.TXD, U6.7(VIA)             (Input A, Side 2 -> MCU RX)
+MCU_RX         : U6.2(VOA), MOD1.D0(RX)          (Output A, Side 1)
+
+VCC_USB_PC     : MOD6.5V, U6.8(VDD2), C11_ISO.1
+GND_USB_PC     : MOD6.GND, U6.5(GND2), C11_ISO.2
+
+--------------------------------------------------------------------------------
+C. I2C-BUS (ADS1115 & OLED), TEMPERATUR (DS18B20) OG RELÆSTYRING
+--------------------------------------------------------------------------------
+I2C_SDA        : MOD1.A4(SDA), MOD2.SDA, MOD3.SDA, R_I2C_SDA.2
+I2C_SCL        : MOD1.A5(SCL), MOD2.SCL, MOD3.SCL, R_I2C_SCL.2
+TEMP_1W        : MOD1.D3(1-Wire), U7.2(DQ), R_TEMP.2
+RELAY_CTRL     : MOD1.D4(Range), K1.1(COIL+), D5.K(Katode)
+
+--------------------------------------------------------------------------------
+D. 1 kHz SINUSGENERATOR, HOWLAND STRØMPUMPE OG OPEN-LEAD KLEMME (BLOK 3)
+--------------------------------------------------------------------------------
+PWM_1KHZ       : MOD1.D9(OC1A), R1.1
+LPF_MID        : R1.2, R2.1, C16.1
+LPF_IN         : R2.2, C12.1, U1A.3(+IN_A)
+LPF_OUT        : U1A.1(OUT_A), U1A.2(-IN_A), C16.2, R7.1
+
+HOW_POS        : R7.2, R8.1, U1B.5(+IN_B)
+HOW_NEG        : R9.1, R10.1, U1B.6(-IN_B), C_fb.1
+HOW_OUT        : U1B.7(OUT_B), R10.2, C_fb.2, R_comp.1, R_snub.1
+HOW_SNUB       : R_snub.2, C_snub.1
+
+SHUNT_COM      : R_comp.2, K1.3(COM)
+SHUNT_LOW      : K1.5(NC), R11.1                 (20,0 Ω = 25,0 mA RMS)
+SHUNT_HIGH     : K1.4(NO), R12.1                 (2,00 kΩ = 0,250 mA RMS)
+
+FORCE_NODE     : R11.2, R12.2, R8.2, C1.1, Q3.C(Collector), U8.3(+IN_A), U8.6(-IN_B)
+FORCE_RET      : R9.2, VREF_2V5, C2.1
+
+-- Open-lead aktiv vinduesklemme (U8 = LM393, Q3 = BC337, < 1 ms responstid) --
+CLAMP_TH_HI    : U8.2(-IN_A), R_cl1.1, R_cl2.1   (Tærskel: VREF_2V5 + 0,07 V)
+CLAMP_TH_LO    : U8.5(+IN_B), R_cl3.1, R_cl4.1   (Tærskel: VREF_2V5 - 0,07 V)
+CLAMP_OR       : U8.1(OUT_A), U8.7(OUT_B), R_cl_pu.2, R_cl_b.1
+CLAMP_BASE     : R_cl_b.2, Q3.B(Base)
+(R_cl1.2 = VCC_5V, R_cl2.2 = VREF_2V5; R_cl3.2 = VREF_2V5, R_cl4.2 = GND_SYS)
+
+--------------------------------------------------------------------------------
+E. 4-LEDER KELVIN-INDGANG, DC-BIAS, ESD (P6KE43A) OG 36 V BESKYTTELSE (BLOK 4)
+--------------------------------------------------------------------------------
+KELVIN_F_POS   : J1.1(FORCE+), C1.2, R_bias_F1.1, D_ESD1.1
+KELVIN_F_NEG   : J1.4(FORCE-), C2.2, R_bias_F2.1, D_ESD4.1
+KELVIN_S_POS   : J1.2(SENSE+), C3.1, D_ESD2.1
+KELVIN_S_NEG   : J1.3(SENSE-), C4.1, D_ESD3.1
+
+PROT_S_POS     : C3.2, R3.1
+PROT_S_NEG     : C4.2, R4.1
+
+AMP_IN_POS     : R3.2, D1.A(Anode), D2.K(Katode), R5.1, U2.3(+IN_A), C_emi.1
+AMP_IN_NEG     : R4.2, D3.A(Anode), D4.K(Katode), R6.1, U3.3(+IN_A), C_emi.2
+
+--------------------------------------------------------------------------------
+F. INSTRUMENTATIONSFORSTÆRKER (TRIN 1 & 2) OG ANALOG LOCK-IN (BLOK 5)
+--------------------------------------------------------------------------------
+-- Trin 1: Symmetrisk 3-Op-Amp INA (Gain_1 = 21,0 V/V) --
+INA_RG_POS     : U2.2(-IN_A), R13.1, R17.1
+INA_RG_NEG     : U3.2(-IN_A), R14.1, R17.2
+INA_OUT1       : U2.1(OUT_A), R13.2, R15.1
+INA_OUT2       : U3.1(OUT_A), R14.2, R16.1
+INA_DIFF_NEG   : U2.6(-IN_B), R15.2, R15B.1
+INA_DIFF_POS   : U2.5(+IN_B), R16.2, R16B.1
+STAGE1_OUT     : U2.7(OUT_B), R15B.2, C13.1
+
+-- Trin 2: AC-koblet non-inverting forstærker (Gain_2 = 1,50 V/V) --
+STAGE2_IN      : C13.2, R18.2, R_bias_U3B.1, U3.5(+IN_B)
+STAGE2_FB      : U3.6(-IN_B), R19.1, R19B.1, C14.1
+STAGE2_OUT     : U3.7(OUT_B), R19.2, C14.2, R20.1, U5.12(X0)
+
+-- Analog Lock-In inverter (-1x) og 74HC4053N demodulator --
+INV_NODE       : R20.2, R21.1, U4.2(-IN_A)
+LOCKIN_INV     : U4.1(OUT_A), R21.2, U5.13(X1)
+LOCKIN_SYNC    : MOD1.D10(OC1B), R24.1
+MUX_CTRL       : R24.2, U5.11(A)
+LOCKIN_RAW     : U5.14(X_COM), R22.1
+
+-- 4,82 Hz lavpasfilter og differentiel ADS1115 indgang --
+ADC_SIG_IN     : R22.2, C15.1, MOD2.AIN0
+ADC_REF_IN     : VREF_2V5, MOD2.AIN1, C_AIN1.1
+
+--------------------------------------------------------------------------------
+G. KICAD 10 ERC/DRC KONTROLPUNKTER (0 FEJL)
+--------------------------------------------------------------------------------
+- U6 isolation:       Ingen net deles mellem Side 1 (ben 1-4) og Side 2 (ben 5-8).
+- Afkobling (C5-C10): Placeres <= 5 mm fra forsyningsben på U1-U6.
+- C11_ISO:            Placeres <= 5 mm fra U6.8(VDD2) og U6.5(GND2).
+- Kelvin-stjernepunkt: FORCE+/SENSE+ og FORCE-/SENSE- mødes FØRST ved J1.
+- C15.2 & C_AIN1.2:   Begge til GND_SYS (IKKE VREF_2V5).
+- U5.9(C) & U5.10(B): Begge til GND_SYS (IKKE VREF_2V5).
+- D_ESD1–D_ESD4:      P6KE43A (standoff 36,8 V > 36 V DC).
+================================================================================
